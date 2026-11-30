@@ -1,0 +1,8 @@
+[alias]
+dev = "run -- --development"
+
+[target.x86_64-pc-windows-msvc]
+# Static CRT. x86-64-v2 (SSE4.2, POPCNT) is the Windows 11 24H2 CPU baseline.
+# RUSTFLAGS/CARGO_ENCODED_RUSTFLAGS replace these, so scripts that set them
+# repeat both flags.
+rustflags = ["-C", "target-feature=+crt-static", "-C", "target-cpu=x86-64-v2"]

@@ -1,0 +1,14 @@
+/target/
+/dev-data/
+stations.m3u
+state.txt
+tray-radio.log
+*.log
+*.pdb
+/dist/
+*.profraw
+*.profdata
+
+# Private contributor instructions and local helpers.
+/.local/
+/AGENTS.local.md
