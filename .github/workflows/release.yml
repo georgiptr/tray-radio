@@ -39,5 +39,21 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "Tag $env:GITHUB_REF_NAME does not match Cargo version $version" }
-          gh release create "$env:GITHUB_REF_NAME" (Get-ChildItem dist/*.zip) --draft --verify-tag --title "TrayRadio $version" --notes 'Draft.'
-          if ($LASTEXITCODE -ne 0) { throw 'Draft release creation failed' }
+          # The release commit's body is the changelog; the notes repeat it under a heading.
+          $changelog = (git log -1 --format=%b "$env:GITHUB_REF_NAME" | Out-String).Trim()
+          if (-not $changelog) { throw 'The release commit has no changelog in its body' }
+          $notes = Join-Path $env:RUNNER_TEMP 'notes.md'
+          Set-Content -Path $notes -Encoding utf8 -Value "## What's new in TrayRadio $version`n`n$changelog"
+          $assets = @(Get-ChildItem dist/*.zip | ForEach-Object FullName)
+          if ($assets.Count -ne 1) { throw 'Expected one ZIP' }
+          # A re-run (after the tag moved before publishing) refreshes the existing draft.
+          $state = gh release view "$env:GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>$null
+          if ($LASTEXITCODE -eq 0 -and $state -eq 'false') { throw 'The release is already published' }
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "$env:GITHUB_REF_NAME" @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw 'Asset upload failed' }
+            gh release edit "$env:GITHUB_REF_NAME" --notes-file $notes --title "TrayRadio $version"
+          } else {
+            gh release create "$env:GITHUB_REF_NAME" @assets --draft --verify-tag --title "TrayRadio $version" --notes-file $notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Draft release update failed' }

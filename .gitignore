@@ -2,6 +2,7 @@
 /dev-data/
 stations.m3u
 state.txt
+state.json
 tray-radio.log
 *.log
 *.pdb

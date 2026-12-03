@@ -21,10 +21,11 @@ Choose Rust module boundaries for this app, not a generic shared framework.
 **PLAN_FIRST.** Explain consequential decisions, ask high-level questions, agree on a short plan,
 then implement. Reuse settled decisions below rather than guessing or re-asking.
 
-- Interface: Tray-only native Win32 app. Single-color white old-school mono radio icon (1 speaker next to rectangle/tuner; explicit exception to the 4-color tray rule) with a subtle dev marker in --development. Both left and right clicks open the native tray menu: status/version header, optional ICY now-playing line, Play/Stop, full station list from stations.m3u, Open/Reload stations.m3u, Start with Windows, Log, Exit.
-- Windows startup: Tray menu checkbox 'Start with Windows' (default off) using HKCU\Software\Microsoft\Windows\CurrentVersion\Run value 'TrayRadio' and StartupApproved check; disabled/grayed in --development and smoke modes.
-- State behavior: Starts stopped on launch and remembers the last selected station in state.txt beside the executable. On unexpected stream drop or sleep/resume while playing, auto-reconnects with bounded exponential backoff (2s, 5s, 10s, 20s, 30s) before settling in Error. Auto-reloads stations.m3u when edited without interrupting an active station still in the list.
-- Version policy: Semver starting at 1.0.0. Cargo.toml is the single source; `src/version.rs` and the executable version resource (build.rs) derive from it. Shown in --version, tray menu status header and tooltip. Bump only in release commits.
+- Interface: Tray app with one Settings window. Single-color white old-school mono radio icon (1 speaker next to rectangle/tuner; explicit exception to the 4-color tray rule) with a subtle dev marker in --development. Both left and right clicks open the tray menu, a custom Direct2D popup (`src/menu_popup.rs`, geometry and logic in `src/tray_menu.rs`) in the Windows 11 menu look: acrylic backdrop (solid fallback), rounded corners, light/dark and accent, appears at once; crossfades for selection, Play/Stop, title and hover. Main column: ICY now-playing line (always reserved, blank without a title, so the height stays fixed), station list from stations.m3u (fits the work area, then scrolls), Previous / Play-Stop / Next row (icon-font glyphs; Next/Previous play the neighbor and wrap). Left column: Settings (cog) above Exit (power) at the bottom. It closes on focus loss, Esc or another tray click, supports arrows/Enter, and updates in place while open. No status/version header: state and version are in the tooltip. Settings holds Open stations.m3u, Reload stations, 'Close menu after choosing a station' (default on; when off, station and transport clicks leave the menu open), Appearance (Auto / Light / Dark segmented choice for the menu and Settings; Auto follows Windows), Start with Windows and Open log. README screenshots come from synthetic data via scripts/capture-screenshots.ps1.
+- Settings window: modern Windows 11 look drawn with Direct2D/DirectWrite in `src/gfx`: follows the Appearance choice (Auto = Windows light/dark) and the Windows accent colour, red accent in --development, DWM title bar colours, per-monitor DPI. Labels and values only, no explanatory captions.
+- Windows startup: Settings toggle 'Start with Windows' (default off) using HKCU\Software\Microsoft\Windows\CurrentVersion\Run value 'TrayRadio' and StartupApproved check; disabled/grayed in --development and smoke modes.
+- State behavior: Starts stopped on launch. state.json beside the executable holds the last selected station, close_menu_on_station and theme (auto/light/dark; unknown names read as auto) (flat JSON, read/written without crates; unknown keys ignored; an old state.txt is migrated once and removed). On unexpected stream drop or sleep/resume while playing, auto-reconnects with bounded exponential backoff (2s, 5s, 10s, 20s, 30s) before settling in Error. Auto-reloads stations.m3u when edited without interrupting an active station still in the list.
+- Version policy: Semver starting at 1.0.0. Cargo.toml is the single source; `src/version.rs` and the executable version resource (build.rs) derive from it. Shown in --version, tooltip and the Settings window title. Bump only in release commits.
 - Executable: `tray-radio.exe`
 - GitHub release: Released on GitHub as `georgiptr/tray-radio`; portable ZIP built by the tag workflow. See [docs/RELEASING.md](docs/RELEASING.md).
 
@@ -44,8 +45,9 @@ tests require deliberate opt-in. A debug build alone is not isolation.
 **TRAY_CONTRACT.** Tray colors: gray inactive; green active/normal; yellow pending/warning; red
 failure. Mark development with a title/tooltip/badge rather than treating red as
 its mode color.
-For tray-only apps both mouse buttons open the menu. Baseline menu: status/version,
-app controls, startup checkbox if selected, Log, Exit.
+Both mouse buttons open the menu. This app's agreed custom menu replaces the
+baseline native menu, status/version line, startup checkbox and Log with a
+Settings window (see Interface).
 
 **SEMVER.** The version in Cargo.toml (`MAJOR.MINOR.PATCH`) is the single source.
 Show it in tray status/tooltip and window titles where present, and provide
@@ -53,8 +55,13 @@ Show it in tray status/tooltip and window titles where present, and provide
 for fixes, minor for features, major for breaking data/settings changes. Builds,
 commits and local deploys do not bump it.
 
-**DPI_AWARE.** Windows/dialogs must be DPI-aware. Themes, high-contrast features, keyboard
-navigation enhancements and screenshot-review gates are not baseline scope.
+**DPI_AWARE.** Windows/dialogs must be DPI-aware. Theme pickers beyond Appearance, high-contrast features,
+keyboard navigation enhancements and screenshot-review gates are not baseline scope.
+
+**MODERN_UI.** Windows/dialogs use the modern Windows 11 look: drawn with
+Direct2D/DirectWrite, following the Windows light/dark theme and accent (red
+accent in development), toggle switches for settings, labels and values only.
+The tray menu is the same kind of drawn popup (see Interface), not a native menu.
 
 ## Named maintainability rules
 
@@ -111,10 +118,20 @@ for routine confirmation. Initialize/reuse local Git. Inspect staged changes;
 exclude runtime files, credentials, logs, captures, development data and build
 output. Do not publish, push, or create remote repositories unless requested.
 
+**RELEASE_BUILDS.** Release assets are built only by the tag-triggered GitHub
+Actions workflow, never uploaded from this machine. Copying a local build into
+the deployment folder is the **local install**; call it that in reports, never
+a deployment or release.
+
 **ONE_COMMIT_PER_RELEASE.** Local work may use separate commits. The remote only
 receives releases: before each release, squash all commits since the previous
-release tag into one commit titled exactly `Release vX.Y.Z`, with no body, and
-push nothing between releases.
+release tag into one commit titled exactly `Release vX.Y.Z`, and push nothing
+between releases.
+
+**CHANGELOG.** Each release states what changed for users in two places with
+the same content: the body of the `Release vX.Y.Z` commit and the GitHub
+Release notes, which the release workflow copies from that body. Write it as
+described in [docs/RELEASING.md](docs/RELEASING.md#release-notes).
 
 **NO_PRIVATE_DETAILS.** Tracked files, commit messages, tags, release notes and
 binaries never contain local machine paths, usernames, email addresses, private

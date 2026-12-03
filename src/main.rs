@@ -3,15 +3,21 @@
 mod audio;
 mod cli;
 mod framing;
+mod gfx;
 mod icon;
 mod icon_art;
 mod icy;
 mod instance;
 mod log;
 mod m3u;
+mod menu_popup;
 mod paths;
+mod settings_model;
+mod settings_window;
 mod startup_logic;
 mod state;
+mod state_file;
+mod tray_menu;
 mod ui;
 mod version;
 mod windows_startup;
@@ -129,6 +135,9 @@ mod architecture_guards {
             "src/paths.rs",
             "src/startup_logic.rs",
             "src/state.rs",
+            "src/state_file.rs",
+            "src/settings_model.rs",
+            "src/tray_menu.rs",
         ];
         for rel in core_files {
             let content = fs::read_to_string(Path::new(rel))

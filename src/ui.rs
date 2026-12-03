@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
@@ -12,14 +12,11 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CW_USEDEFAULT, CheckMenuRadioItem, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, HMENU, KillTimer, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SW_SHOWNORMAL, SetForegroundWindow,
-    SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
+    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetMessageW, GetSystemMetrics, KillTimer, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
+    SW_SHOWNORMAL, SetTimer, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::PCWSTR;
 
@@ -27,8 +24,13 @@ use crate::audio::{AudioEvent, AudioWorker};
 use crate::icon::OwnedIcon;
 use crate::log::AppLogger;
 use crate::m3u::{Station, default_sample_m3u, parse_m3u};
-use crate::paths::{AppPaths, PersistedState};
+use crate::menu_popup::{self, WM_MENU_COMMAND};
+use crate::paths::AppPaths;
+use crate::settings_model::{SettingsControl, SettingsView};
+use crate::settings_window::{self, WM_SETTINGS_COMMAND};
 use crate::state::{RadioController, StateAction};
+use crate::state_file::{PersistedState, StateSource, resolve_startup_state};
+use crate::tray_menu::{MenuCommand, MenuModel, TransportButton, keeps_menu_open};
 use crate::version::display_title;
 use crate::windows_startup::WindowsStartup;
 
@@ -39,13 +41,15 @@ const TIMER_WATCH_CONFIG: usize = 1;
 const TIMER_RECONNECT: usize = 2;
 const TIMER_SMOKE: usize = 3;
 
-const ID_PLAY_STOP: usize = 1001;
-const ID_OPEN_STATIONS: usize = 1002;
-const ID_RELOAD_STATIONS: usize = 1003;
-const ID_START_WITH_WINDOWS: usize = 1004;
-const ID_OPEN_LOG: usize = 1005;
-const ID_EXIT: usize = 1006;
-const ID_STATION_BASE: usize = 2000;
+/// What happens to the tray menu after a command, decided while the runtime is
+/// borrowed and carried out after the borrow ends (`NATIVE_LIFETIMES`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuOutcome {
+    Close,
+    KeepOpen,
+    OpenSettings(SettingsView),
+    Exit,
+}
 
 enum WorkerMessage {
     Audio(AudioEvent),
@@ -78,9 +82,9 @@ struct AppRuntime {
     startup: Option<WindowsStartup>,
     icon: OwnedIcon,
     controller: RadioController,
+    persisted: PersistedState,
     audio: AudioWorker,
     queue: Arc<Mutex<VecDeque<WorkerMessage>>>,
-    taskbar_created_msg: u32,
     pending_reconnect_gen: Option<u64>,
     last_stations_stamp: Option<FileStamp>,
     tray_added: bool,
@@ -88,6 +92,8 @@ struct AppRuntime {
 
 thread_local! {
     static APP_STATE: RefCell<Option<AppRuntime>> = const { RefCell::new(None) };
+    /// Kept apart from APP_STATE so every message can read it without a borrow.
+    static TASKBAR_CREATED_MSG: Cell<u32> = const { Cell::new(0) };
 }
 
 fn wide_null(s: &str) -> Vec<u16> {
@@ -104,8 +110,8 @@ pub fn run_tray_app(
 ) -> Result<(), String> {
     ensure_stations_file(&paths.stations_file, &logger);
     let stations = load_stations(&paths.stations_file, &logger);
-    let saved_state = load_persisted_state(&paths.state_file);
-    let controller = RadioController::new(stations, saved_state.last_station_url);
+    let persisted = load_persisted_state(&paths, &logger);
+    let controller = RadioController::new(stations, persisted.last_station_url.clone());
 
     let hinstance =
         unsafe { GetModuleHandleW(None) }.map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
@@ -168,6 +174,7 @@ pub fn run_tray_app(
 
     let taskbar_msg_name = wide_null("TaskbarCreated");
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(PCWSTR(taskbar_msg_name.as_ptr())) };
+    TASKBAR_CREATED_MSG.set(taskbar_created_msg);
     let last_stations_stamp = FileStamp::of(&paths.stations_file);
 
     let mut runtime = AppRuntime {
@@ -178,9 +185,9 @@ pub fn run_tray_app(
         startup,
         icon,
         controller,
+        persisted,
         audio,
         queue,
-        taskbar_created_msg,
         pending_reconnect_gen: None,
         last_stations_stamp,
         tray_added: false,
@@ -310,12 +317,8 @@ impl AppRuntime {
                     }
                 }
                 StateAction::PersistSelectedUrl(url) => {
-                    let state = PersistedState {
-                        last_station_url: url,
-                    };
-                    if let Err(e) = fs::write(&self.paths.state_file, state.serialize()) {
-                        self.logger.warn(&format!("Failed to write state.txt: {e}"));
-                    }
+                    self.persisted.last_station_url = url;
+                    self.save_state();
                 }
             }
         }
@@ -373,225 +376,201 @@ impl AppRuntime {
         }
     }
 
-    fn build_tray_menu(&self) -> Result<HMENU, String> {
-        let menu =
-            unsafe { CreatePopupMenu() }.map_err(|e| format!("CreatePopupMenu failed: {e}"))?;
-
-        let header = wide_null(&self.controller.menu_status_header(self.dev_mode));
-        unsafe {
-            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(header.as_ptr()));
+    fn save_state(&self) {
+        if let Err(e) = fs::write(&self.paths.state_file, self.persisted.to_json()) {
+            self.logger
+                .warn(&format!("Failed to write state.json: {e}"));
         }
-
-        if let Some(title) = self.controller.now_playing() {
-            let line = wide_null(&format!("♪ {title}"));
-            unsafe {
-                let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(line.as_ptr()));
-            }
-        }
-
-        unsafe {
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        }
-
-        let play_stop_label = if self.controller.is_active() {
-            "Stop"
-        } else {
-            "Play"
-        };
-        let play_stop_flags =
-            if self.controller.is_active() || !self.controller.stations().is_empty() {
-                MF_STRING
-            } else {
-                MF_STRING | MF_GRAYED
-            };
-        let play_stop_w = wide_null(play_stop_label);
-        unsafe {
-            let _ = AppendMenuW(
-                menu,
-                play_stop_flags,
-                ID_PLAY_STOP,
-                PCWSTR(play_stop_w.as_ptr()),
-            );
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        }
-
-        let stations = self.controller.stations();
-        if stations.is_empty() {
-            let empty_w = wide_null("(No stations in stations.m3u)");
-            unsafe {
-                let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(empty_w.as_ptr()));
-            }
-        } else {
-            let selected_url = self.controller.selected_url();
-            let mut checked_id: Option<u32> = None;
-            for (idx, station) in stations.iter().enumerate() {
-                let cmd_id = ID_STATION_BASE + idx;
-                let escaped = station.name.replace('&', "&&");
-                let label_w = wide_null(&escaped);
-                unsafe {
-                    let _ = AppendMenuW(menu, MF_STRING, cmd_id, PCWSTR(label_w.as_ptr()));
-                }
-                if selected_url == Some(station.url.as_str()) {
-                    checked_id = Some(cmd_id as u32);
-                }
-            }
-            if let Some(id) = checked_id {
-                let first = ID_STATION_BASE as u32;
-                let last = (ID_STATION_BASE + stations.len() - 1) as u32;
-                unsafe {
-                    let _ = CheckMenuRadioItem(menu, first, last, id, 0);
-                }
-            }
-        }
-
-        unsafe {
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        }
-
-        let open_w = wide_null("Open stations.m3u");
-        let reload_w = wide_null("Reload stations");
-        unsafe {
-            let _ = AppendMenuW(menu, MF_STRING, ID_OPEN_STATIONS, PCWSTR(open_w.as_ptr()));
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING,
-                ID_RELOAD_STATIONS,
-                PCWSTR(reload_w.as_ptr()),
-            );
-        }
-
-        let startup_flags = match &self.startup {
-            Some(s) => match s.is_enabled() {
-                Ok(true) => MF_STRING | MF_CHECKED,
-                Ok(false) => MF_STRING | MF_UNCHECKED,
-                Err(e) => {
-                    self.logger.warn(&format!("Startup state read failed: {e}"));
-                    MF_STRING | MF_UNCHECKED
-                }
-            },
-            None => MF_STRING | MF_GRAYED | MF_UNCHECKED,
-        };
-        let startup_w = wide_null("Start with Windows");
-        let log_w = wide_null("Log");
-        let exit_w = wide_null("Exit");
-        unsafe {
-            let _ = AppendMenuW(
-                menu,
-                startup_flags,
-                ID_START_WITH_WINDOWS,
-                PCWSTR(startup_w.as_ptr()),
-            );
-            let _ = AppendMenuW(menu, MF_STRING, ID_OPEN_LOG, PCWSTR(log_w.as_ptr()));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, PCWSTR(exit_w.as_ptr()));
-        }
-
-        Ok(menu)
     }
 
-    fn handle_command(&mut self, cmd_id: usize) {
-        match cmd_id {
-            ID_PLAY_STOP => {
-                let actions = self.controller.toggle_play_stop();
-                self.apply_actions(actions);
+    fn settings_view(&self) -> SettingsView {
+        let start_with_windows = self.startup.as_ref().map(|s| match s.is_enabled() {
+            Ok(enabled) => enabled,
+            Err(e) => {
+                self.logger.warn(&format!("Startup state read failed: {e}"));
+                false
             }
-            ID_OPEN_STATIONS => {
+        });
+        SettingsView {
+            start_with_windows,
+            close_menu_on_station: self.persisted.close_menu_on_station,
+            theme: self.persisted.theme,
+        }
+    }
+
+    fn menu_model(&self) -> MenuModel {
+        let stations = self.controller.stations();
+        let selected_url = self.controller.selected_url();
+        MenuModel {
+            now_playing: self.controller.now_playing().map(str::to_string),
+            stations: stations.iter().map(|s| s.name.clone()).collect(),
+            selected: stations
+                .iter()
+                .position(|s| Some(s.url.as_str()) == selected_url),
+            playing: self.controller.is_active(),
+            theme: self.persisted.theme,
+        }
+    }
+
+    fn handle_menu_command(&mut self, command: MenuCommand) -> MenuOutcome {
+        let actions = match command {
+            MenuCommand::Station(index) => self.controller.play_index(index),
+            MenuCommand::Transport(TransportButton::Previous) => self.controller.play_previous(),
+            MenuCommand::Transport(TransportButton::PlayStop) => self.controller.toggle_play_stop(),
+            MenuCommand::Transport(TransportButton::Next) => self.controller.play_next(),
+            MenuCommand::Settings => return MenuOutcome::OpenSettings(self.settings_view()),
+            MenuCommand::Exit => return MenuOutcome::Exit,
+        };
+        self.apply_actions(actions);
+        if keeps_menu_open(command, self.persisted.close_menu_on_station) {
+            MenuOutcome::KeepOpen
+        } else {
+            MenuOutcome::Close
+        }
+    }
+
+    fn handle_settings_command(&mut self, control: SettingsControl) -> SettingsView {
+        match control {
+            SettingsControl::OpenStations => {
                 ensure_stations_file(&self.paths.stations_file, &self.logger);
                 open_with_shell(&self.paths.stations_file);
             }
-            ID_RELOAD_STATIONS => {
-                self.reload_stations_from_disk();
+            SettingsControl::ReloadStations => self.reload_stations_from_disk(),
+            SettingsControl::CloseMenuOnStation => {
+                self.persisted.close_menu_on_station = !self.persisted.close_menu_on_station;
+                self.logger.info(&format!(
+                    "Close menu after choosing a station: {}",
+                    self.persisted.close_menu_on_station
+                ));
+                self.save_state();
             }
-            ID_START_WITH_WINDOWS => {
-                if let Some(startup) = &self.startup {
-                    match startup.is_enabled() {
-                        Ok(true) => match startup.disable() {
-                            Ok(_) => self.logger.info(&format!(
-                                "Start with Windows disabled ({})",
-                                startup.command()
-                            )),
-                            Err(e) => self
-                                .logger
-                                .error(&format!("Failed to disable Start with Windows: {e}")),
-                        },
-                        Ok(false) => match startup.enable() {
-                            Ok(replaced) => {
-                                if let Some(prev) = replaced {
-                                    self.logger.info(&format!(
-                                        "Replaced previous Start with Windows command: {prev}"
-                                    ));
-                                }
-                                self.logger.info(&format!(
-                                    "Start with Windows enabled ({})",
-                                    startup.command()
-                                ));
-                            }
-                            Err(e) => self
-                                .logger
-                                .error(&format!("Failed to enable Start with Windows: {e}")),
-                        },
-                        Err(e) => self
-                            .logger
-                            .error(&format!("Failed to read Start with Windows state: {e}")),
-                    }
-                    // Re-read fresh state on next menu open; log if unreadable.
-                    let _ = startup.is_enabled();
+            SettingsControl::Theme(theme) => {
+                if self.persisted.theme != theme {
+                    self.persisted.theme = theme;
+                    self.logger.info(&format!("Theme: {}", theme.as_str()));
+                    self.save_state();
                 }
             }
-            ID_OPEN_LOG => {
+            SettingsControl::StartWithWindows => self.toggle_start_with_windows(),
+            SettingsControl::OpenLog => {
                 self.logger.info("Opening log file");
                 open_with_shell(self.logger.path());
             }
-            ID_EXIT => unsafe {
-                let _ = DestroyWindow(self.hwnd);
+        }
+        self.settings_view()
+    }
+
+    fn toggle_start_with_windows(&self) {
+        let Some(startup) = &self.startup else {
+            return;
+        };
+        match startup.is_enabled() {
+            Ok(true) => match startup.disable() {
+                Ok(_) => self.logger.info(&format!(
+                    "Start with Windows disabled ({})",
+                    startup.command()
+                )),
+                Err(e) => self
+                    .logger
+                    .error(&format!("Failed to disable Start with Windows: {e}")),
             },
-            id if id >= ID_STATION_BASE => {
-                let index = id - ID_STATION_BASE;
-                let actions = self.controller.play_index(index);
-                self.apply_actions(actions);
-            }
-            _ => {}
+            Ok(false) => match startup.enable() {
+                Ok(replaced) => {
+                    if let Some(prev) = replaced {
+                        self.logger.info(&format!(
+                            "Replaced previous Start with Windows command: {prev}"
+                        ));
+                    }
+                    self.logger.info(&format!(
+                        "Start with Windows enabled ({})",
+                        startup.command()
+                    ));
+                }
+                Err(e) => self
+                    .logger
+                    .error(&format!("Failed to enable Start with Windows: {e}")),
+            },
+            Err(e) => self
+                .logger
+                .error(&format!("Failed to read Start with Windows state: {e}")),
         }
     }
 }
 
-fn show_tray_menu(hwnd: HWND) {
-    // Build the menu while borrowing APP_STATE, then release the borrow BEFORE TrackPopupMenu
-    // so reentrant Win32 messages during menu tracking never collide with RefCell (NATIVE_LIFETIMES).
-    let menu = APP_STATE.with(|cell| {
-        let guard = cell.borrow();
-        guard.as_ref().and_then(|rt| rt.build_tray_menu().ok())
-    });
-    let Some(menu) = menu else {
+/// Opens the tray menu at the pointer, or closes it when it is already open.
+fn toggle_tray_menu(hwnd: HWND) {
+    if menu_popup::is_open() {
+        menu_popup::close();
+        return;
+    }
+    if menu_popup::take_recent_dismissal() {
+        // This click on the tray icon is what just closed the menu.
+        return;
+    }
+    let Some((model, dev_mode)) = APP_STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|rt| (rt.menu_model(), rt.dev_mode))
+    }) else {
         return;
     };
-
-    let mut pt = POINT::default();
+    let mut anchor = POINT::default();
     unsafe {
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let _ = TrackPopupMenu(
-            menu,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
-            pt.x,
-            pt.y,
-            None,
-            hwnd,
-            None,
-        );
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
+        let _ = GetCursorPos(&mut anchor);
+    }
+    if let Err(e) = menu_popup::open(hwnd, model, dev_mode, anchor) {
+        log_error(&format!("Could not open the tray menu: {e}"));
+    }
+}
+
+/// Pushes the current state to the open menu, so it updates in place.
+fn refresh_tray_menu() {
+    if !menu_popup::is_open() {
+        return;
+    }
+    let model = APP_STATE.with(|cell| cell.borrow().as_ref().map(AppRuntime::menu_model));
+    if let Some(model) = model {
+        menu_popup::update(model);
+    }
+}
+
+fn log_error(message: &str) {
+    APP_STATE.with(|cell| {
+        if let Some(rt) = cell.borrow().as_ref() {
+            rt.logger.error(message);
+        }
+    });
+}
+
+/// Applies a command chosen in the tray menu.
+fn run_menu_command(hwnd: HWND, command: MenuCommand) {
+    let outcome = APP_STATE.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .map_or(MenuOutcome::Close, |rt| rt.handle_menu_command(command))
+    });
+    match outcome {
+        MenuOutcome::KeepOpen => refresh_tray_menu(),
+        MenuOutcome::Close => menu_popup::close(),
+        MenuOutcome::OpenSettings(view) => {
+            menu_popup::close();
+            let dev_mode =
+                APP_STATE.with(|cell| cell.borrow().as_ref().is_some_and(|rt| rt.dev_mode));
+            if let Err(e) = settings_window::open(hwnd, view, dev_mode) {
+                log_error(&format!("Could not open Settings: {e}"));
+            }
+        }
+        MenuOutcome::Exit => {
+            menu_popup::close();
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
     }
 }
 
 extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let taskbar_msg = APP_STATE.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|rt| rt.taskbar_created_msg)
-            .unwrap_or(0)
-    });
-
+    let taskbar_msg = TASKBAR_CREATED_MSG.get();
     if taskbar_msg != 0 && msg == taskbar_msg {
         APP_STATE.with(|cell| {
             if let Some(rt) = cell.borrow_mut().as_mut() {
@@ -605,17 +584,28 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
         WM_TRAY => {
             let mouse_msg = (lparam.0 as u32) & 0xFFFF;
             if mouse_msg == WM_LBUTTONUP || mouse_msg == WM_RBUTTONUP {
-                show_tray_menu(hwnd);
+                toggle_tray_menu(hwnd);
             }
             LRESULT(0)
         }
-        WM_COMMAND => {
-            let cmd_id = wparam.0 & 0xFFFF;
-            APP_STATE.with(|cell| {
-                if let Some(rt) = cell.borrow_mut().as_mut() {
-                    rt.handle_command(cmd_id);
+        WM_MENU_COMMAND => {
+            if let Some(command) = MenuCommand::from_code(wparam.0) {
+                run_menu_command(hwnd, command);
+            }
+            LRESULT(0)
+        }
+        WM_SETTINGS_COMMAND => {
+            if let Some(control) = SettingsControl::from_code(wparam.0) {
+                let view = APP_STATE.with(|cell| {
+                    cell.borrow_mut()
+                        .as_mut()
+                        .map(|rt| rt.handle_settings_command(control))
+                });
+                if let Some(view) = view {
+                    settings_window::update(view);
                 }
-            });
+                refresh_tray_menu();
+            }
             LRESULT(0)
         }
         WM_WORKER_EVENT => {
@@ -624,6 +614,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                     rt.drain_worker_messages();
                 }
             });
+            refresh_tray_menu();
             LRESULT(0)
         }
         WM_TIMER => {
@@ -654,6 +645,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 },
                 _ => {}
             }
+            refresh_tray_menu();
             LRESULT(0)
         }
         WM_POWERBROADCAST => {
@@ -665,6 +657,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                         rt.apply_actions(actions);
                     }
                 });
+                refresh_tray_menu();
             }
             LRESULT(1)
         }
@@ -675,6 +668,8 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             LRESULT(0)
         }
         WM_DESTROY => {
+            menu_popup::close();
+            settings_window::close();
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_WATCH_CONFIG);
                 let _ = KillTimer(Some(hwnd), TIMER_RECONNECT);
@@ -709,10 +704,38 @@ fn load_stations(path: &Path, logger: &AppLogger) -> Vec<Station> {
     }
 }
 
-fn load_persisted_state(path: &Path) -> PersistedState {
-    fs::read_to_string(path)
-        .map(|s| PersistedState::parse(&s))
-        .unwrap_or_default()
+/// Reads `state.json`, migrating the old `state.txt` once (it is removed after the
+/// JSON file is written). Problems are logged and fall back to defaults.
+fn load_persisted_state(paths: &AppPaths, logger: &AppLogger) -> PersistedState {
+    let read = |path: &Path| match fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            logger.warn(&format!("Failed to read {}: {e}", path.display()));
+            None
+        }
+    };
+    let json = read(&paths.state_file);
+    let legacy = if json.is_none() {
+        read(&paths.legacy_state_file)
+    } else {
+        None
+    };
+    let (state, source) = resolve_startup_state(json.as_deref(), legacy.as_deref());
+    match source {
+        StateSource::Json | StateSource::Fresh => {}
+        StateSource::Invalid(e) => logger.warn(&format!("Ignoring invalid state.json: {e}")),
+        StateSource::MigratedLegacy => match fs::write(&paths.state_file, state.to_json()) {
+            Ok(()) => {
+                if let Err(e) = fs::remove_file(&paths.legacy_state_file) {
+                    logger.warn(&format!("Migrated state.txt but could not remove it: {e}"));
+                }
+                logger.info("Migrated state.txt to state.json");
+            }
+            Err(e) => logger.warn(&format!("Failed to write state.json: {e}")),
+        },
+    }
+    state
 }
 
 fn open_with_shell(path: &Path) {
@@ -732,14 +755,12 @@ fn open_with_shell(path: &Path) {
 
 #[cfg(test)]
 pub mod testing {
+    use crate::settings_model::ThemeChoice;
     use std::sync::OnceLock;
     use windows::Win32::System::StationsAndDesktops::{
         CreateDesktopW, DESKTOP_ACCESS_FLAGS, GetThreadDesktop, HDESK, SetThreadDesktop,
     };
     use windows::Win32::System::Threading::GetCurrentThreadId;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetMenuItemCount, GetMenuState, MF_BYCOMMAND, MF_GRAYED,
-    };
     use windows::core::PCWSTR;
 
     use super::*;
@@ -778,31 +799,41 @@ pub mod testing {
         }
     }
 
-    #[test]
-    fn native_ui_tray_menu_builds_quietly_on_private_desktop_with_dev_startup_grayed() {
-        hidden_desktop();
+    /// A message-only window that receives posted test messages on this thread.
+    pub fn message_window() -> HWND {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+        // SAFETY: plain creation of a STATIC control as a message-only window.
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                windows::core::w!("STATIC"),
+                PCWSTR::null(),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("message-only test window")
+    }
 
+    fn test_runtime(dir_name: &str, stations: Vec<Station>) -> (AppRuntime, std::path::PathBuf) {
         let temp_dir =
-            std::env::temp_dir().join(format!("tray-radio-ui-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("tray-radio-{dir_name}-{}", std::process::id()));
         let _ = fs::create_dir_all(&temp_dir);
         let exe = temp_dir.join("tray-radio.exe");
         let paths = AppPaths::from_exe_path(&exe, true).unwrap();
+        let _ = fs::create_dir_all(&paths.data_dir);
         let logger = Arc::new(AppLogger::new(paths.log_file.clone()));
         let icon = OwnedIcon::create_radio_icon(16, true).unwrap();
-        let stations = vec![
-            Station {
-                name: "Jazz Station".into(),
-                url: "https://example.com/jazz".into(),
-            },
-            Station {
-                name: "Rock".into(),
-                url: "http://example.com/rock".into(),
-            },
-        ];
         let controller = RadioController::new(stations, None);
-        let queue = Arc::new(Mutex::new(VecDeque::new()));
-        let audio = AudioWorker::spawn(true, |_| {});
-
         let rt = AppRuntime {
             hwnd: HWND::default(),
             dev_mode: true,
@@ -811,29 +842,139 @@ pub mod testing {
             startup: None,
             icon,
             controller,
-            audio,
-            queue,
-            taskbar_created_msg: 0,
+            persisted: PersistedState::default(),
+            audio: AudioWorker::spawn(true, |_| {}),
+            queue: Arc::new(Mutex::new(VecDeque::new())),
             pending_reconnect_gen: None,
             last_stations_stamp: None,
             tray_added: false,
         };
+        (rt, temp_dir)
+    }
 
-        let menu = rt.build_tray_menu().expect("menu should build");
-        let count = unsafe { GetMenuItemCount(Some(menu)) };
-        assert!(count >= 10, "expected full tray menu items, got {count}");
+    fn two_stations() -> Vec<Station> {
+        vec![
+            Station {
+                name: "Jazz & Blues".into(),
+                url: "https://example.com/jazz".into(),
+            },
+            Station {
+                name: "Rock".into(),
+                url: "http://example.com/rock".into(),
+            },
+        ]
+    }
 
-        let startup_state =
-            unsafe { GetMenuState(menu, ID_START_WITH_WINDOWS as u32, MF_BYCOMMAND) };
-        assert_ne!(
-            startup_state & MF_GRAYED.0,
-            0,
-            "Start with Windows must be grayed in development mode"
+    #[test]
+    fn menu_model_lists_stations_selection_and_playback() {
+        let (mut rt, temp_dir) = test_runtime("menu", two_stations());
+        let model = rt.menu_model();
+        assert_eq!(
+            model.stations,
+            vec!["Jazz & Blues", "Rock"],
+            "names are shown as-is"
+        );
+        assert_eq!(model.selected, Some(0), "the first station is preselected");
+        assert!(!model.playing);
+        assert_eq!(model.now_playing, None);
+
+        rt.handle_menu_command(MenuCommand::Station(1));
+        let model = rt.menu_model();
+        assert_eq!(model.selected, Some(1));
+        assert!(
+            model.playing,
+            "connecting counts as playing for the Stop button"
         );
 
-        unsafe {
-            let _ = DestroyMenu(menu);
-        }
+        let (empty, empty_dir) = test_runtime("menu-empty", Vec::new());
+        assert!(!empty.menu_model().transport_enabled());
+        let _ = fs::remove_dir_all(&temp_dir);
+        let _ = fs::remove_dir_all(&empty_dir);
+    }
+
+    #[test]
+    fn menu_commands_play_and_keep_the_menu_open_only_when_close_setting_is_off() {
+        let (mut rt, temp_dir) = test_runtime("commands", two_stations());
+
+        assert_eq!(
+            rt.handle_menu_command(MenuCommand::Station(1)),
+            MenuOutcome::Close
+        );
+        assert_eq!(
+            rt.controller.selected_url(),
+            Some("http://example.com/rock")
+        );
+
+        // Turning the setting off from Settings persists it and keeps the menu open.
+        let view = rt.handle_settings_command(SettingsControl::CloseMenuOnStation);
+        assert!(!view.close_menu_on_station);
+        assert_eq!(view.start_with_windows, None, "development has no startup");
+        let view = rt.handle_settings_command(SettingsControl::Theme(ThemeChoice::Dark));
+        assert_eq!(view.theme, ThemeChoice::Dark);
+        assert_eq!(rt.menu_model().theme, ThemeChoice::Dark, "the menu follows");
+        let saved = fs::read_to_string(&rt.paths.state_file).unwrap();
+        let saved = PersistedState::from_json(&saved).unwrap();
+        assert!(!saved.close_menu_on_station);
+        assert_eq!(saved.theme, ThemeChoice::Dark);
+        assert_eq!(
+            saved.last_station_url.as_deref(),
+            Some("http://example.com/rock")
+        );
+
+        assert_eq!(
+            rt.handle_menu_command(MenuCommand::Transport(TransportButton::Next)),
+            MenuOutcome::KeepOpen
+        );
+        assert_eq!(
+            rt.controller.selected_url(),
+            Some("https://example.com/jazz")
+        );
+        assert_eq!(
+            rt.handle_menu_command(MenuCommand::Transport(TransportButton::Previous)),
+            MenuOutcome::KeepOpen
+        );
+        assert_eq!(
+            rt.controller.selected_url(),
+            Some("http://example.com/rock")
+        );
+        assert!(rt.controller.is_active());
+        assert_eq!(
+            rt.handle_menu_command(MenuCommand::Transport(TransportButton::PlayStop)),
+            MenuOutcome::KeepOpen
+        );
+        assert!(!rt.controller.is_active());
+
+        assert!(matches!(
+            rt.handle_menu_command(MenuCommand::Settings),
+            MenuOutcome::OpenSettings(_)
+        ));
+        assert_eq!(rt.handle_menu_command(MenuCommand::Exit), MenuOutcome::Exit);
+
+        // Startup toggling is unavailable in development and changes nothing.
+        let view = rt.handle_settings_command(SettingsControl::StartWithWindows);
+        assert_eq!(view.start_with_windows, None);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn state_txt_is_migrated_to_json_once_and_invalid_json_falls_back() {
+        let (rt, temp_dir) = test_runtime("migrate", Vec::new());
+        let paths = rt.paths.clone();
+        fs::write(&paths.legacy_state_file, "last_station_url=https://old\n").unwrap();
+        let state = load_persisted_state(&paths, &rt.logger);
+        assert_eq!(state.last_station_url.as_deref(), Some("https://old"));
+        assert!(!paths.legacy_state_file.exists(), "state.txt removed");
+        let json = fs::read_to_string(&paths.state_file).unwrap();
+        assert_eq!(PersistedState::from_json(&json).unwrap(), state);
+
+        // Restart: state.json is read as-is.
+        assert_eq!(load_persisted_state(&paths, &rt.logger), state);
+
+        fs::write(&paths.state_file, "{ broken").unwrap();
+        assert_eq!(
+            load_persisted_state(&paths, &rt.logger),
+            PersistedState::default()
+        );
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }

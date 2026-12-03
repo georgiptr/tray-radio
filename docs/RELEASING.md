@@ -5,10 +5,10 @@ and release packages are MIT licensed.
 
 ## Version
 
-`Cargo.toml` holds the only version (`MAJOR.MINOR.PATCH`). `--version`, the tray
-menu header, the tooltip and the executable's version resource all derive from
-it. Bump it only for a release: patch for fixes, minor for features, major for
-changes that break existing `stations.m3u`/`state.txt` data. After changing it,
+`Cargo.toml` holds the only version (`MAJOR.MINOR.PATCH`). `--version`, the
+tooltip, the Settings window title and the executable's version resource all
+derive from it. Bump it only for a release: patch for fixes, minor for features,
+major for changes that break existing `stations.m3u`/`state.json` data. After changing it,
 run `cargo update -p tray-radio --offline` so `Cargo.lock` matches.
 
 ## Build and package
@@ -44,29 +44,39 @@ toolchain paths so the binary does not contain local folder names.
 `.github/workflows/release.yml` runs the headless quality check and packaging on
 `windows-2025`. A manual run uploads the ZIP as a workflow artifact. Pushing a
 tag `vX.Y.Z` that matches the Cargo version also creates a **draft** GitHub
-Release named `TrayRadio X.Y.Z` with the ZIP attached. Third-party actions are
-pinned by commit SHA.
+Release named `TrayRadio X.Y.Z` with the ZIP attached. Its notes are the release
+commit's body under a `## What's new in TrayRadio X.Y.Z` heading; the job fails
+if that body is empty. Re-running it for a moved tag refreshes the existing
+draft (asset and notes) and refuses to touch a published release. Release
+assets come only from this workflow, never from a local build. Third-party
+actions are pinned by commit SHA.
 
 ## Release steps
 
 1. Choose the version and update `Cargo.toml` and `Cargo.lock`.
 2. Run the full quality check locally.
 3. `main` on GitHub holds one commit per release, titled exactly
-   `Release vX.Y.Z` with no body.
+   `Release vX.Y.Z`. Its body is the changelog: the same text as the release
+   notes below.
+   If the README has screenshots, regenerate them first with
+   `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/capture-screenshots.ps1`
+   (synthetic stations, no window appears) and look at each image.
 4. Tag it: `git tag -a vX.Y.Z -m "TrayRadio X.Y.Z"`, then push `main` and the
    tag. The workflow builds the draft release.
 5. Download the draft's ZIP, compare its SHA-256 with the digest GitHub
    reports, check the archive contents and run only `tray-radio.exe --version`
    from the extracted copy.
-6. Replace the placeholder notes, then publish the draft.
+6. Check the draft's notes (copied from the commit body), then publish it.
 
 The ZIP is unsigned. GitHub's asset digests detect changes but are not a
 publisher signature.
 
 ## Release notes
 
-Write for users: a heading `## What's new in TrayRadio X.Y.Z` and a few
-bullets, one per change people will notice, each a bold summary plus one
+The changelog appears twice with the same content: in the GitHub Release notes
+and in the body of the `Release vX.Y.Z` commit (there without the heading,
+wrapped at 72 columns). Write for users: a heading
+`## What's new in TrayRadio X.Y.Z` and a few bullets, one per change people will notice, each a bold summary plus one
 sentence. Compare against the previous release tag. Leave out internal or
 developer-only changes, build settings, tests and verification results, known
 limits, upgrade steps, download instructions and checksums. Do not claim

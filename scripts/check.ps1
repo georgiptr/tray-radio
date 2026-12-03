@@ -35,8 +35,11 @@ try {
         'icy.rs',
         'framing.rs',
         'paths.rs',
+        'settings_model.rs',
         'startup_logic.rs',
-        'state.rs'
+        'state.rs',
+        'state_file.rs',
+        'tray_menu.rs'
     )
 
     $coreCovered = 0

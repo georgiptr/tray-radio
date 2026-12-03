@@ -9,6 +9,18 @@ A lightweight internet radio player that lives in the Windows system tray.
 - Shows the station's "now playing" title when the stream provides it.
 - Private and local: no accounts, cloud or telemetry.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/tray-menu-dark.png">
+    <img alt="The TrayRadio tray menu with a station list and playback buttons" src="docs/images/tray-menu-light.png" width="260">
+  </picture>
+  &nbsp;&nbsp;
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.png">
+    <img alt="The TrayRadio Settings window" src="docs/images/settings-light.png" width="460">
+  </picture>
+</p>
+
 ## Download
 
 Get the portable ZIP for Windows 11 x64 from the
@@ -18,18 +30,29 @@ Extract it anywhere you can write to and run `tray-radio.exe`.
 ## Usage
 
 Click the radio icon in the notification area (left or right button) to open
-the menu:
+the menu. Click outside it, press
+Esc or click the tray icon again to close it.
 
-- **Play / Stop** the selected station.
-- Pick a station from the list.
-- **Open stations.m3u** to edit your station list, **Reload** to apply it.
+- Pick a station from the list. Long lists scroll with the mouse wheel.
+- **Previous / Play-Stop / Next** buttons switch stations and start or stop
+  playback. Next and Previous wrap around the list.
+- The buttons on the left open **Settings** (cog) and **exit** the app (power).
+- The arrow keys, Enter and Esc work too.
+
+The settings window has:
+
+- **Open stations.m3u** to edit your station list, **Reload stations** to apply it.
+- **Close menu after choosing a station** (on by default). Turn it off to keep
+  the menu open while you switch between stations.
+- **Appearance**: Auto (follows Windows), Light or Dark, for the menu and the
+  settings window.
 - **Start with Windows** (off by default).
-- **Log** opens the log file; **Exit** closes the app.
+- **Open log** opens the diagnostic log.
 
 TrayRadio always starts stopped and remembers the last selected station. If a
 stream drops, or Windows wakes from sleep while playing, it reconnects
-automatically a few times before showing an error. The top line of the menu
-shows the current state.
+automatically a few times before showing an error. Hover over the tray icon to
+see the current state.
 
 ## Stations
 
@@ -53,7 +76,7 @@ TrayRadio is portable. Everything stays in the folder next to `tray-radio.exe`:
 | File | Contents |
 | --- | --- |
 | `stations.m3u` | Your station list. |
-| `state.txt` | The last selected station. |
+| `state.json` | The last selected station and your settings. |
 | `tray-radio.log` | Diagnostic log. |
 
 To remove TrayRadio, turn off **Start with Windows** if you enabled it, exit the

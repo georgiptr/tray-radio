@@ -20,6 +20,17 @@ impl OwnedIcon {
         Ok(Self { hicon })
     }
 
+    /// The same artwork with its white (gray) pixels recoloured to `tint`, for window
+    /// title bars where white would vanish on a light background. Coloured marker
+    /// pixels keep their colour.
+    pub fn create_tinted_radio_icon(size: i32, tint: (u8, u8, u8)) -> Result<Self, String> {
+        let dim = size.clamp(16, 256) as u32;
+        let mut rgba = render_radio_rgba(dim, false);
+        tint_gray_pixels(&mut rgba, tint);
+        let hicon = create_hicon_from_rgba(dim, &rgba)?;
+        Ok(Self { hicon })
+    }
+
     pub fn raw(&self) -> HICON {
         self.hicon
     }
@@ -32,6 +43,18 @@ impl Drop for OwnedIcon {
             unsafe {
                 let _ = DestroyIcon(self.hicon);
             }
+        }
+    }
+}
+
+fn tint_gray_pixels(rgba: &mut [u8], tint: (u8, u8, u8)) {
+    let scale = |level: u8, channel: u8| ((level as u16 * channel as u16) / 255) as u8;
+    for px in rgba.as_chunks_mut::<4>().0 {
+        if px[0] == px[1] && px[1] == px[2] {
+            let level = px[0];
+            px[0] = scale(level, tint.0);
+            px[1] = scale(level, tint.1);
+            px[2] = scale(level, tint.2);
         }
     }
 }
@@ -115,5 +138,16 @@ mod tests {
         assert!(!normal.raw().is_invalid());
         let dev = OwnedIcon::create_radio_icon(16, true).unwrap();
         assert!(!dev.raw().is_invalid());
+        let tinted = OwnedIcon::create_tinted_radio_icon(24, (0x1a, 0x1a, 0x1a)).unwrap();
+        assert!(!tinted.raw().is_invalid());
+    }
+
+    #[test]
+    fn tint_recolours_only_gray_pixels() {
+        let mut px = vec![255, 255, 255, 255, 128, 128, 128, 200, 255, 0, 0, 255];
+        tint_gray_pixels(&mut px, (0, 51, 255));
+        assert_eq!(&px[0..4], &[0, 51, 255, 255]);
+        assert_eq!(&px[4..8], &[0, 25, 128, 200]);
+        assert_eq!(&px[8..12], &[255, 0, 0, 255], "marker colour kept");
     }
 }

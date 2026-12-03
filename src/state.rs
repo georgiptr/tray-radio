@@ -134,6 +134,34 @@ impl RadioController {
         ]
     }
 
+    /// Plays the station after the selected one, wrapping from the last to the first.
+    pub fn play_next(&mut self) -> Vec<StateAction> {
+        self.play_adjacent(true)
+    }
+
+    /// Plays the station before the selected one, wrapping from the first to the last.
+    pub fn play_previous(&mut self) -> Vec<StateAction> {
+        self.play_adjacent(false)
+    }
+
+    fn play_adjacent(&mut self, forward: bool) -> Vec<StateAction> {
+        let len = self.stations.len();
+        if len == 0 {
+            return Vec::new();
+        }
+        let current = self
+            .selected_url
+            .as_deref()
+            .and_then(|u| self.stations.iter().position(|s| s.url == u));
+        let index = match (current, forward) {
+            (Some(i), true) => (i + 1) % len,
+            (Some(i), false) => (i + len - 1) % len,
+            (None, true) => 0,
+            (None, false) => len - 1,
+        };
+        self.play_index(index)
+    }
+
     /// Stops playback and cancels any pending reconnect.
     pub fn stop(&mut self) -> Vec<StateAction> {
         self.generation += 1;
@@ -308,7 +336,7 @@ impl RadioController {
         actions
     }
 
-    pub fn menu_status_header(&self, dev_mode: bool) -> String {
+    pub fn status_text(&self, dev_mode: bool) -> String {
         let prefix = display_title(dev_mode);
         match &self.state {
             PlaybackState::Stopped => format!("{prefix} — Stopped"),
@@ -343,7 +371,7 @@ impl RadioController {
                 station,
                 now_playing: Some(title),
             } => format!("{} — {}\n{}", display_title(dev_mode), station.name, title),
-            _ => self.menu_status_header(dev_mode),
+            _ => self.status_text(dev_mode),
         };
         truncate_chars(&raw, MAX_TOOLTIP_CHARS)
     }
@@ -423,7 +451,7 @@ mod tests {
                 },
             ]
         );
-        assert!(ctrl.menu_status_header(false).contains("Connecting: Jazz"));
+        assert!(ctrl.status_text(false).contains("Connecting: Jazz"));
 
         assert!(!ctrl.on_stream_playing(gen_id + 99));
         assert!(ctrl.on_stream_playing(gen_id));
@@ -439,6 +467,48 @@ mod tests {
         );
         assert_eq!(ctrl.state(), &PlaybackState::Stopped);
         assert_eq!(ctrl.now_playing(), None);
+    }
+
+    #[test]
+    fn next_and_previous_play_neighbors_and_wrap_around() {
+        let mut ctrl = RadioController::new(sample_stations(), None);
+        let urls: Vec<String> = sample_stations().iter().map(|s| s.url.clone()).collect();
+        let last = urls.len() - 1;
+
+        // Next from the remembered first station plays the second, even while stopped.
+        let actions = ctrl.play_next();
+        assert!(ctrl.is_active());
+        assert_eq!(ctrl.selected_url(), Some(urls[1].as_str()));
+        assert!(actions.contains(&StateAction::PersistSelectedUrl(Some(urls[1].clone()))));
+
+        ctrl.play_index(last);
+        ctrl.play_next();
+        assert_eq!(
+            ctrl.selected_url(),
+            Some(urls[0].as_str()),
+            "wraps to first"
+        );
+        ctrl.play_previous();
+        assert_eq!(
+            ctrl.selected_url(),
+            Some(urls[last].as_str()),
+            "wraps to last"
+        );
+        ctrl.play_previous();
+        assert_eq!(ctrl.selected_url(), Some(urls[last - 1].as_str()));
+
+        let mut unselected = RadioController::new(sample_stations(), None);
+        unselected.selected_url = None;
+        unselected.play_next();
+        assert_eq!(unselected.selected_url(), Some(urls[0].as_str()));
+        unselected.selected_url = None;
+        unselected.play_previous();
+        assert_eq!(unselected.selected_url(), Some(urls[last].as_str()));
+
+        let mut empty = RadioController::new(Vec::new(), None);
+        assert!(empty.play_next().is_empty());
+        assert!(empty.play_previous().is_empty());
+        assert!(!empty.is_active());
     }
 
     #[test]
@@ -461,7 +531,7 @@ mod tests {
                 ],
                 "step {i}"
             );
-            assert!(ctrl.menu_status_header(true).contains("Retry"));
+            assert!(ctrl.status_text(true).contains("Retry"));
             let retry_actions = ctrl.on_reconnect_timer(gen_id);
             assert_eq!(
                 retry_actions,
@@ -471,7 +541,7 @@ mod tests {
                 }]
             );
             if i > 0 {
-                assert!(ctrl.menu_status_header(false).contains("Reconnecting"));
+                assert!(ctrl.status_text(false).contains("Reconnecting"));
             }
         }
 
@@ -484,7 +554,7 @@ mod tests {
         assert_eq!(ctrl.intent(), UserIntent::Stopped);
         assert!(matches!(ctrl.state(), PlaybackState::Error { .. }));
         assert!(
-            ctrl.menu_status_header(false)
+            ctrl.status_text(false)
                 .contains("Error (Rock): unreachable")
         );
     }
