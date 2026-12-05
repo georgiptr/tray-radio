@@ -27,6 +27,58 @@ pub struct AudioFrame {
     pub data: Vec<u8>,
     pub sample_rate: u32,
     pub channels: u32,
+    /// PCM samples per channel the frame decodes to (at `sample_rate`).
+    pub samples: u32,
+}
+
+impl AudioFrame {
+    /// Playing time of the frame in microseconds.
+    pub fn duration_us(&self) -> u64 {
+        u64::from(self.samples) * 1_000_000 / u64::from(self.sample_rate.max(1))
+    }
+}
+
+/// The newest frames of a stream up to a playing time (`PURE_CORE`): a prefetched
+/// station keeps its last few seconds here, so playback can start from them at once.
+#[derive(Debug)]
+pub struct FrameRing {
+    frames: std::collections::VecDeque<AudioFrame>,
+    held_us: u64,
+    capacity_us: u64,
+}
+
+impl FrameRing {
+    pub fn new(capacity_us: u64) -> Self {
+        Self {
+            frames: std::collections::VecDeque::new(),
+            held_us: 0,
+            capacity_us,
+        }
+    }
+
+    /// Adds a frame, dropping the oldest ones beyond the capacity.
+    pub fn push(&mut self, frame: AudioFrame) {
+        self.held_us += frame.duration_us();
+        self.frames.push_back(frame);
+        while self.held_us > self.capacity_us {
+            let Some(old) = self.frames.pop_front() else {
+                break;
+            };
+            self.held_us -= old.duration_us();
+        }
+    }
+
+    /// Playing time held, in microseconds.
+    #[cfg(test)]
+    pub fn held_us(&self) -> u64 {
+        self.held_us
+    }
+
+    /// Takes all frames, oldest first, leaving the ring empty.
+    pub fn drain(&mut self) -> impl Iterator<Item = AudioFrame> + '_ {
+        self.held_us = 0;
+        self.frames.drain(..)
+    }
 }
 
 /// Pure ADTS (AAC / HE-AAC) and MPEG Layer III (MP3) frame extractor (`PURE_CORE`).
@@ -79,6 +131,8 @@ fn next_adts_frame(buf: &mut Vec<u8>) -> Option<AudioFrame> {
                         data,
                         sample_rate,
                         channels,
+                        // An ADTS frame holds one raw data block of 1024 samples.
+                        samples: 1024,
                     });
                 }
                 if i > 0 {
@@ -154,6 +208,8 @@ fn next_mp3_frame(buf: &mut Vec<u8>) -> Option<AudioFrame> {
                                 data,
                                 sample_rate,
                                 channels,
+                                // MPEG-1 Layer III: 1152 samples; MPEG-2/2.5: 576.
+                                samples: if ver == 3 { 1152 } else { 576 },
                             });
                         }
                         if i > 0 {
@@ -202,6 +258,31 @@ mod tests {
     }
 
     #[test]
+    fn frame_ring_keeps_the_newest_frames_up_to_its_capacity() {
+        let frame = |tag: u8| AudioFrame {
+            data: vec![tag],
+            sample_rate: 48000,
+            channels: 2,
+            samples: 1152, // 24 ms
+        };
+        assert_eq!(frame(0).duration_us(), 24_000);
+        let mut ring = FrameRing::new(100_000);
+        for tag in 0..10 {
+            ring.push(frame(tag));
+        }
+        assert_eq!(ring.held_us(), 96_000, "four 24 ms frames fit in 100 ms");
+        let tags: Vec<u8> = ring.drain().map(|f| f.data[0]).collect();
+        assert_eq!(tags, vec![6, 7, 8, 9], "oldest dropped, order kept");
+        assert_eq!(ring.held_us(), 0);
+        assert_eq!(ring.drain().count(), 0);
+
+        // A frame longer than the capacity is not kept.
+        let mut tiny = FrameRing::new(1_000);
+        tiny.push(frame(1));
+        assert_eq!((tiny.held_us(), tiny.drain().count()), (0, 0));
+    }
+
+    #[test]
     fn detects_codec_from_content_type_and_url() {
         assert_eq!(
             StreamCodec::detect("audio/aac", "http://x/s"),
@@ -237,6 +318,7 @@ mod tests {
         let got = ex.next_frame().expect("expected complete ADTS frame");
         assert_eq!(got.sample_rate, 44100);
         assert_eq!(got.channels, 2);
+        assert_eq!(got.samples, 1024);
         assert_eq!(got.data, frame);
 
         // Unmatched noise is bounded and drained.
@@ -264,6 +346,7 @@ mod tests {
         assert_eq!(got.sample_rate, 44100);
         assert_eq!(got.channels, 2);
         assert_eq!(got.data.len(), 417);
+        assert_eq!(got.samples, 1152);
 
         // MPEG-2 mono 64kbps 22050Hz (ver=2, layer=1, br_idx=8, sr_idx=0, pad=0, ch_mode=3)
         // frame_len = 72 * 64000 / 22050 = 208
@@ -276,6 +359,7 @@ mod tests {
         let got2 = ex.next_frame().expect("expected MPEG-2 frame");
         assert_eq!(got2.sample_rate, 22050);
         assert_eq!(got2.channels, 1);
+        assert_eq!(got2.samples, 576);
 
         // MPEG-2.5 8kbps 11025Hz (ver=0, layer=1, br_idx=1, sr_idx=0) -> 72*8000/11025 = 52
         let mut m25 = vec![0u8; 52];

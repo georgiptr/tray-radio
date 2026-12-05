@@ -231,7 +231,6 @@ pub fn transport_cells(row: Rect) -> [Rect; 3] {
 }
 
 impl MenuLayout {
-    #[cfg(test)]
     pub fn row_rect(&self, row: Row) -> Option<Rect> {
         self.rows
             .iter()
@@ -360,19 +359,81 @@ pub struct Placement {
     pub upward: bool,
 }
 
-/// Places a `size` popup at `anchor` like a native tray menu: above and to the
-/// right of the pointer, flipped and clamped to stay inside the work area.
-pub fn place(anchor: (i32, i32), size: (i32, i32), work: PxRect) -> Placement {
-    let (w, h) = size;
-    let mut x = anchor.0;
-    if x + w > work.right {
-        x = anchor.0 - w;
+impl PxRect {
+    /// A zero-size rectangle at a point (the pointer, when the icon's own
+    /// rectangle is unavailable).
+    pub fn at(x: i32, y: i32) -> Self {
+        Self {
+            left: x,
+            top: y,
+            right: x,
+            bottom: y,
+        }
     }
-    let x = x.min(work.right - w).max(work.left);
-    let upward = anchor.1 - h >= work.top;
-    let y = if upward { anchor.1 - h } else { anchor.1 };
+
+    pub fn center(&self) -> (i32, i32) {
+        ((self.left + self.right) / 2, (self.top + self.bottom) / 2)
+    }
+}
+
+/// Places a `size` popup for the tray icon at `anchor`: centred horizontally on
+/// the icon and above it (below it for a top taskbar), clamped inside the work
+/// area. It depends only on the icon, not on where on the icon the click landed.
+pub fn place(anchor: PxRect, size: (i32, i32), work: PxRect) -> Placement {
+    let (w, h) = size;
+    let x = (anchor.center().0 - w / 2)
+        .min(work.right - w)
+        .max(work.left);
+    let upward = anchor.top - h >= work.top;
+    let y = if upward {
+        anchor.top - h
+    } else {
+        anchor.bottom
+    };
     let y = y.min(work.bottom - h).max(work.top);
     Placement { x, y, upward }
+}
+
+/// Hover time before the full song title appears.
+pub const TIP_DELAY_MS: u32 = 500;
+pub const TIP_PAD_X: f32 = 8.0;
+pub const TIP_PAD_Y: f32 = 6.0;
+/// Widest the title tooltip gets before it wraps.
+pub const TIP_MAX_W: f32 = 400.0;
+pub const TIP_MAX_LINES: f32 = 3.0;
+/// Space between the tooltip and the title line.
+pub const TIP_GAP: f32 = 4.0;
+
+/// The song title does not fit its line and is cut off with an ellipsis.
+pub fn title_truncated(natural_width: f32, available: f32) -> bool {
+    natural_width > available + 0.5
+}
+
+/// Width of the tooltip's text: the title's own width, wrapping past the maximum.
+pub fn tip_text_width(natural_width: f32) -> f32 {
+    natural_width.ceil().min(TIP_MAX_W - 2.0 * TIP_PAD_X)
+}
+
+/// Tooltip size in DIPs for wrapped text of `text_h`, at most `TIP_MAX_LINES` lines.
+pub fn tip_size(text_w: f32, text_h: f32, line_h: f32) -> (f32, f32) {
+    (
+        text_w + 2.0 * TIP_PAD_X,
+        text_h.min(TIP_MAX_LINES * line_h).ceil() + 2.0 * TIP_PAD_Y,
+    )
+}
+
+/// Places a `size` tooltip for the title line `line` (screen pixels): text aligned
+/// with the title, just above the line, or just below when there is no room above.
+pub fn place_tip(line: PxRect, size: (i32, i32), pad_x: i32, gap: i32, work: PxRect) -> (i32, i32) {
+    let (w, h) = size;
+    let x = (line.left - pad_x).min(work.right - w).max(work.left);
+    let above = line.top - gap - h;
+    let y = if above >= work.top {
+        above
+    } else {
+        line.bottom + gap
+    };
+    (x, y.min(work.bottom - h).max(work.top))
 }
 
 /// Fade length when the selected station or the Play/Stop icon changes.
@@ -700,29 +761,85 @@ mod tests {
     }
 
     #[test]
-    fn placement_opens_above_the_pointer_and_stays_on_screen() {
+    fn placement_centres_on_the_icon_above_the_taskbar_and_stays_on_screen() {
         let work = PxRect {
             left: 0,
             top: 0,
             right: 1920,
             bottom: 1040,
         };
-        let p = place((1700, 1060), (300, 400), work);
+        let icon = |left: i32| PxRect {
+            left,
+            top: 1044,
+            right: left + 32,
+            bottom: 1076,
+        };
+        let p = place(icon(1500), (300, 400), work);
         assert_eq!(
             p,
             Placement {
-                x: 1400,
+                x: 1366,
                 y: 640,
                 upward: true
             },
-            "flipped left, clamped above the taskbar"
+            "centred on the icon, resting on the work area bottom"
         );
-        let p = place((100, 1000), (300, 400), work);
-        assert_eq!((p.x, p.y, p.upward), (100, 600, true));
-        let p = place((100, 20), (300, 400), work);
+        // Where on the icon the click lands does not matter: only the icon does.
+        assert_eq!(place(icon(1500), (300, 400), work), p);
+        let p = place(icon(1880), (300, 400), work);
+        assert_eq!(p.x, 1620, "pushed back from the right edge, never flipped");
+        let p = place(PxRect::at(100, 1000), (300, 400), work);
+        assert_eq!((p.x, p.y, p.upward), (0, 600, true), "pointer fallback");
+        let p = place(PxRect::at(100, 20), (300, 400), work);
         assert_eq!((p.y, p.upward), (20, false), "top taskbar opens downward");
-        let p = place((-50, 500), (300, 2000), work);
+        let p = place(PxRect::at(-50, 500), (300, 2000), work);
         assert_eq!((p.x, p.y), (0, 0), "oversized popups pin to the work area");
+    }
+
+    #[test]
+    fn title_tooltip_appears_only_when_cut_off_and_stays_on_screen() {
+        assert!(title_truncated(301.0, 300.0));
+        assert!(!title_truncated(300.2, 300.0));
+        assert!(!title_truncated(120.0, 300.0));
+
+        // Short enough: one line at its own width; long: capped and wrapped.
+        assert_eq!(tip_text_width(250.3), 251.0);
+        assert_eq!(tip_text_width(900.0), TIP_MAX_W - 2.0 * TIP_PAD_X);
+        assert_eq!(tip_size(251.0, 19.0, 19.0), (267.0, 31.0));
+        assert_eq!(
+            tip_size(384.0, 200.0, 19.0),
+            (400.0, 57.0 + 2.0 * TIP_PAD_Y),
+            "at most three lines"
+        );
+
+        let work = PxRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let line = PxRect {
+            left: 1500,
+            top: 600,
+            right: 1800,
+            bottom: 632,
+        };
+        assert_eq!(place_tip(line, (300, 40), 8, 4, work), (1492, 556), "above");
+        let top_line = PxRect {
+            top: 10,
+            bottom: 42,
+            ..line
+        };
+        assert_eq!(
+            place_tip(top_line, (300, 40), 8, 4, work),
+            (1492, 46),
+            "below"
+        );
+        assert_eq!(
+            place_tip(line, (600, 40), 8, 4, work).0,
+            1320,
+            "kept on screen"
+        );
     }
 
     #[test]

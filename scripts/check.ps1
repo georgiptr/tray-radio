@@ -35,6 +35,7 @@ try {
         'icy.rs',
         'framing.rs',
         'paths.rs',
+        'prefetch.rs',
         'settings_model.rs',
         'startup_logic.rs',
         'state.rs',

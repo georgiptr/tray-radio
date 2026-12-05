@@ -579,6 +579,7 @@ mod tests {
         let view = SettingsView {
             start_with_windows: None,
             close_menu_on_station: true,
+            fast_switching: false,
             theme: ThemeChoice::Auto,
         };
         open(owner, view, true).expect("settings window opens");
@@ -627,6 +628,7 @@ mod tests {
         let enabled = SettingsView {
             start_with_windows: Some(false),
             close_menu_on_station: false,
+            fast_switching: false,
             theme: ThemeChoice::Auto,
         };
         update(SettingsView {
@@ -696,6 +698,7 @@ mod tests {
         let view = SettingsView {
             start_with_windows: Some(false),
             close_menu_on_station: true,
+            fast_switching: false,
             theme: ThemeChoice::Auto,
         };
         open(owner, view, false).unwrap();

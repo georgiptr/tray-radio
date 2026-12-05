@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::mem::{ManuallyDrop, size_of};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -37,8 +37,9 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{PCWSTR, PWSTR};
 
-use crate::framing::{FrameExtractor, StreamCodec};
+use crate::framing::{AudioFrame, FrameExtractor, FrameRing, StreamCodec};
 use crate::icy::IcyDemuxer;
+use crate::prefetch;
 
 const WAVE_SLOTS: usize = 50; // 50 x 100ms = 5.0s jitter buffer
 const PREBUFFER_CHUNKS: usize = 4; // 400ms initial cushion before waveOut starts
@@ -56,17 +57,33 @@ pub enum AudioEvent {
         generation: u64,
         reason: String,
     },
+    /// A background (prefetched) stream failed; it is retried once while still wanted.
+    PrefetchFailed {
+        url: String,
+        reason: String,
+        retrying: bool,
+    },
 }
 
 enum AudioCommand {
-    Play { url: String, generation: u64 },
+    /// Play `url`, taking over its prefetched stream when there is one, and keep
+    /// exactly `prefetch` streaming in the background (the station left included).
+    Play {
+        url: String,
+        generation: u64,
+        prefetch: Vec<String>,
+    },
+    /// Keep exactly these stations streaming in the background.
+    Prefetch(Vec<String>),
     Stop,
     Shutdown,
 }
 
 /// Single-owner audio worker (`SINGLE_OWNER`, `BOUNDED_BACKGROUND_WORK`).
 /// Streams over WinHTTP with inline ICY metadata, decodes MP3/AAC/AAC+ via
-/// Media Foundation MFTs, and plays PCM via Win32 `waveOut`.
+/// Media Foundation MFTs, and plays PCM via Win32 `waveOut`. For fast station
+/// switching it also keeps a bounded set of stations streaming into short buffers
+/// without decoding them, and promotes one to playback on Play.
 pub struct AudioWorker {
     tx: Sender<AudioCommand>,
     thread: Option<JoinHandle<()>>,
@@ -96,8 +113,16 @@ impl AudioWorker {
         }
     }
 
-    pub fn play(&self, generation: u64, url: String) {
-        let _ = self.tx.send(AudioCommand::Play { url, generation });
+    pub fn play(&self, generation: u64, url: String, prefetch: Vec<String>) {
+        let _ = self.tx.send(AudioCommand::Play {
+            url,
+            generation,
+            prefetch,
+        });
+    }
+
+    pub fn prefetch(&self, urls: Vec<String>) {
+        let _ = self.tx.send(AudioCommand::Prefetch(urls));
     }
 
     pub fn stop(&self) {
@@ -114,32 +139,49 @@ impl Drop for AudioWorker {
     }
 }
 
+const FAKE_CONNECT: Duration = Duration::from_millis(120);
+const FAKE_TITLE: &str = "Dev Synth - Simulated Stream";
+
+/// Dry-run audio for development and tests: no network or sound. A station connects
+/// after a short delay, or at once when it was prefetched.
 fn run_fake_loop<F: Fn(AudioEvent)>(rx: Receiver<AudioCommand>, on_event: &F) {
-    while let Ok(cmd) = rx.recv() {
+    let started = |generation: u64| {
+        on_event(AudioEvent::Playing { generation });
+        on_event(AudioEvent::IcyTitle {
+            generation,
+            title: Some(FAKE_TITLE.to_string()),
+        });
+    };
+    let mut connecting: Option<u64> = None;
+    let mut prefetched: Vec<String> = Vec::new();
+    loop {
+        let cmd = if connecting.is_some() {
+            rx.recv_timeout(FAKE_CONNECT)
+        } else {
+            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        };
         match cmd {
-            AudioCommand::Play { generation, .. } => {
-                match rx.recv_timeout(Duration::from_millis(120)) {
-                    Ok(AudioCommand::Shutdown) => break,
-                    Ok(AudioCommand::Stop) => continue,
-                    Ok(AudioCommand::Play { generation: g2, .. }) => {
-                        on_event(AudioEvent::Playing { generation: g2 });
-                        on_event(AudioEvent::IcyTitle {
-                            generation: g2,
-                            title: Some("Dev Synth - Simulated Stream".to_string()),
-                        });
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        on_event(AudioEvent::Playing { generation });
-                        on_event(AudioEvent::IcyTitle {
-                            generation,
-                            title: Some("Dev Synth - Simulated Stream".to_string()),
-                        });
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(generation) = connecting.take() {
+                    started(generation);
                 }
             }
-            AudioCommand::Stop => {}
-            AudioCommand::Shutdown => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) | Ok(AudioCommand::Shutdown) => break,
+            Ok(AudioCommand::Play {
+                url,
+                generation,
+                prefetch,
+            }) => {
+                if prefetched.contains(&url) {
+                    connecting = None;
+                    started(generation);
+                } else {
+                    connecting = Some(generation);
+                }
+                prefetched = prefetch;
+            }
+            Ok(AudioCommand::Prefetch(urls)) => prefetched = urls,
+            Ok(AudioCommand::Stop) => connecting = None,
         }
     }
 }
@@ -191,26 +233,196 @@ impl CancelToken {
     }
 }
 
-struct ActiveStream {
-    cancel: Arc<CancelToken>,
+/// `StreamControl::mode` while the stream only buffers (generations start at 1).
+const MODE_PREFETCH: u64 = 0;
+/// `StreamControl::mode` once the stream thread has given up; it cannot be promoted.
+const MODE_DEAD: u64 = u64::MAX;
+
+/// Shared between the audio worker and one stream thread. `mode` is the playback
+/// generation while playing, or `MODE_PREFETCH` / `MODE_DEAD`. Promotion, demotion
+/// and the thread's exit all use compare-and-swap, so the worker never promotes a
+/// stream that is quietly exiting.
+struct StreamControl {
+    cancel: CancelToken,
+    mode: AtomicU64,
+}
+
+impl StreamControl {
+    fn new(mode: u64) -> Self {
+        Self {
+            cancel: CancelToken::new(),
+            mode: AtomicU64::new(mode),
+        }
+    }
+
+    /// The generation to play for, or `None` while buffering (or dead).
+    fn generation(&self) -> Option<u64> {
+        match self.mode.load(Ordering::Acquire) {
+            MODE_PREFETCH | MODE_DEAD => None,
+            generation => Some(generation),
+        }
+    }
+
+    fn swap_mode(&self, from: u64, to: u64) -> bool {
+        self.mode
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Waits up to `delay`; returns early when promoted. False when cancelled.
+    fn wait_unless_promoted(&self, delay: Duration) -> bool {
+        let until = Instant::now() + delay;
+        while Instant::now() < until && !self.cancel.is_cancelled() && self.generation().is_none() {
+            thread::sleep(Duration::from_millis(50));
+        }
+        !self.cancel.is_cancelled()
+    }
+}
+
+struct StreamHandle {
+    url: String,
+    control: Arc<StreamControl>,
     join: Option<JoinHandle<()>>,
 }
 
-impl ActiveStream {
-    fn stop(mut self) {
-        self.cancel.cancel();
+impl StreamHandle {
+    fn spawn<F>(url: String, mode: u64, on_event: &Arc<F>) -> Result<Self, String>
+    where
+        F: Fn(AudioEvent) + Send + Sync + 'static,
+    {
+        let control = Arc::new(StreamControl::new(mode));
+        let worker_control = Arc::clone(&control);
+        let cb = Arc::clone(on_event);
+        let worker_url = url.clone();
+        let join = thread::Builder::new()
+            .name("tray-radio-stream".to_string())
+            .spawn(move || run_stream(&worker_url, &worker_control, &*cb))
+            .map_err(|e| format!("failed to spawn stream thread: {e}"))?;
+        Ok(Self {
+            url,
+            control,
+            join: Some(join),
+        })
+    }
+
+    fn is_finished(&self) -> bool {
+        self.join.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Takes a buffering stream over for playback; false if it already gave up.
+    fn promote(&self, generation: u64) -> bool {
+        self.control.swap_mode(MODE_PREFETCH, generation)
+    }
+
+    /// Stops playback but keeps the stream buffering in the background.
+    fn demote(&self) {
+        if let Some(generation) = self.control.generation() {
+            self.control.swap_mode(generation, MODE_PREFETCH);
+        }
+    }
+
+    fn cancel(&self) {
+        self.control.cancel.cancel();
+    }
+}
+
+impl Drop for StreamHandle {
+    fn drop(&mut self) {
+        self.cancel();
         if let Some(handle) = self.join.take() {
             let _ = handle.join();
         }
     }
 }
 
-impl Drop for ActiveStream {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-        if let Some(handle) = self.join.take() {
-            let _ = handle.join();
+/// Stops streams: cancels all first so their threads wind down together, then joins.
+fn stop_all(streams: Vec<StreamHandle>) {
+    for stream in &streams {
+        stream.cancel();
+    }
+    drop(streams);
+}
+
+/// Owns the playing stream and the prefetched ones (`SINGLE_OWNER`).
+struct StreamPool<F> {
+    on_event: Arc<F>,
+    active: Option<StreamHandle>,
+    prefetched: Vec<StreamHandle>,
+}
+
+impl<F> StreamPool<F>
+where
+    F: Fn(AudioEvent) + Send + Sync + 'static,
+{
+    fn play(&mut self, url: String, generation: u64, prefetch: &[String]) {
+        if let Some(old) = self.active.take() {
+            if old.url == url {
+                stop_all(vec![old]);
+            } else {
+                old.demote();
+                self.prefetched.push(old);
+            }
         }
+        let (finished, live): (Vec<_>, Vec<_>) = self
+            .prefetched
+            .drain(..)
+            .partition(StreamHandle::is_finished);
+        self.prefetched = live;
+        stop_all(finished);
+
+        let promoted = self
+            .prefetched
+            .iter()
+            .position(|s| s.url == url)
+            .map(|i| self.prefetched.remove(i))
+            .filter(|s| s.promote(generation));
+        self.active = match promoted {
+            Some(stream) => Some(stream),
+            None => match StreamHandle::spawn(url, generation, &self.on_event) {
+                Ok(stream) => Some(stream),
+                Err(reason) => {
+                    (self.on_event)(AudioEvent::Error { generation, reason });
+                    None
+                }
+            },
+        };
+        self.set_prefetch(prefetch);
+    }
+
+    /// Keeps exactly `urls` buffering in the background (never the playing station).
+    fn set_prefetch(&mut self, urls: &[String]) {
+        let active_url = self.active.as_ref().map(|s| s.url.as_str());
+        let (keep, unwanted): (Vec<_>, Vec<_>) = self
+            .prefetched
+            .drain(..)
+            .partition(|s| urls.contains(&s.url) && Some(s.url.as_str()) != active_url);
+        self.prefetched = keep;
+        stop_all(unwanted);
+        for url in urls {
+            if Some(url.as_str()) == active_url || self.prefetched.iter().any(|s| s.url == *url) {
+                continue;
+            }
+            match StreamHandle::spawn(url.clone(), MODE_PREFETCH, &self.on_event) {
+                Ok(stream) => self.prefetched.push(stream),
+                Err(reason) => (self.on_event)(AudioEvent::PrefetchFailed {
+                    url: url.clone(),
+                    reason,
+                    retrying: false,
+                }),
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(active) = self.active.take() {
+            stop_all(vec![active]);
+        }
+    }
+
+    fn shutdown(&mut self) {
+        let mut all = std::mem::take(&mut self.prefetched);
+        all.extend(self.active.take());
+        stop_all(all);
     }
 }
 
@@ -218,49 +430,71 @@ fn run_controller_loop<F>(rx: Receiver<AudioCommand>, on_event: Arc<F>)
 where
     F: Fn(AudioEvent) + Send + Sync + 'static,
 {
-    let mut active: Option<ActiveStream> = None;
-
+    let mut pool = StreamPool {
+        on_event,
+        active: None,
+        prefetched: Vec::new(),
+    };
     while let Ok(cmd) = rx.recv() {
         match cmd {
-            AudioCommand::Play { url, generation } => {
-                if let Some(prev) = active.take() {
-                    prev.stop();
-                }
-                let cancel = Arc::new(CancelToken::new());
-                let cancel_worker = Arc::clone(&cancel);
-                let cb = Arc::clone(&on_event);
-                let join = thread::Builder::new()
-                    .name("tray-radio-stream".to_string())
-                    .spawn(move || {
-                        if let Err(reason) = stream_and_play(&url, generation, &cancel_worker, &*cb)
-                            && !cancel_worker.is_cancelled()
-                        {
-                            cb(AudioEvent::Error { generation, reason });
-                        }
-                    })
-                    .ok();
-                if join.is_some() {
-                    active = Some(ActiveStream { cancel, join });
-                } else {
-                    on_event(AudioEvent::Error {
-                        generation,
-                        reason: "failed to spawn stream thread".to_string(),
-                    });
-                }
-            }
-            AudioCommand::Stop => {
-                if let Some(prev) = active.take() {
-                    prev.stop();
-                }
-            }
-            AudioCommand::Shutdown => {
-                if let Some(prev) = active.take() {
-                    prev.stop();
-                }
-                break;
-            }
+            AudioCommand::Play {
+                url,
+                generation,
+                prefetch,
+            } => pool.play(url, generation, &prefetch),
+            AudioCommand::Prefetch(urls) => pool.set_prefetch(&urls),
+            AudioCommand::Stop => pool.stop(),
+            AudioCommand::Shutdown => break,
         }
     }
+    pool.shutdown();
+}
+
+/// One stream thread: connects, buffers or plays as `control` says, and reports how
+/// it ended. A playing stream reports its failure (the controller reconnects); a
+/// buffering one is retried once after `RETRY_DELAY_MS`, then gives up quietly.
+fn run_stream<F: Fn(AudioEvent)>(url: &str, control: &StreamControl, on_event: &F) {
+    let mut retried = false;
+    loop {
+        let result = stream_session(url, control, on_event);
+        if control.cancel.is_cancelled() {
+            break;
+        }
+        let reason = match result {
+            Ok(()) => break,
+            Err(reason) => reason,
+        };
+        if let Some(generation) = control.generation() {
+            on_event(AudioEvent::Error { generation, reason });
+            break;
+        }
+        if !retried {
+            retried = true;
+            on_event(AudioEvent::PrefetchFailed {
+                url: url.to_string(),
+                reason,
+                retrying: true,
+            });
+            if control.wait_unless_promoted(Duration::from_millis(prefetch::RETRY_DELAY_MS)) {
+                continue;
+            }
+            break;
+        }
+        if control.swap_mode(MODE_PREFETCH, MODE_DEAD) {
+            on_event(AudioEvent::PrefetchFailed {
+                url: url.to_string(),
+                reason,
+                retrying: false,
+            });
+            return;
+        }
+        // Promoted just as it failed: report it like any playing stream.
+        if let Some(generation) = control.generation() {
+            on_event(AudioEvent::Error { generation, reason });
+        }
+        break;
+    }
+    control.mode.store(MODE_DEAD, Ordering::Release);
 }
 
 struct ComMfGuard {
@@ -648,14 +882,12 @@ impl Drop for WaveOutPlayer {
     }
 }
 
-fn stream_and_play<F: Fn(AudioEvent)>(
+fn stream_session<F: Fn(AudioEvent)>(
     url: &str,
-    generation: u64,
-    cancel: &CancelToken,
+    control: &StreamControl,
     on_event: &F,
 ) -> Result<(), String> {
-    let _guard = ComMfGuard::init()?;
-
+    let cancel = &control.cancel;
     let mut host_buf = vec![0u16; 256];
     let mut path_buf = vec![0u16; 2048];
     let mut comps = URL_COMPONENTS {
@@ -726,7 +958,7 @@ fn stream_and_play<F: Fn(AudioEvent)>(
         return Ok(());
     }
 
-    let result = run_http_decode_loop(req_raw, url, generation, cancel, on_event);
+    let result = run_http_decode_loop(req_raw, url, control, on_event);
 
     if let Some(h) = cancel.clear_request() {
         unsafe {
@@ -736,13 +968,128 @@ fn stream_and_play<F: Fn(AudioEvent)>(
     result
 }
 
+/// Decoding and `waveOut` for a stream while it is the one playing. Dropped when the
+/// stream goes back to buffering. Fields drop in order, so the decoder and player are
+/// released before Media Foundation and COM shut down on this thread.
+struct Playback {
+    generation: u64,
+    decoder: Option<MfAudioDecoder>,
+    wave: Option<WaveOutPlayer>,
+    _com: ComMfGuard,
+    codec: StreamCodec,
+    pcm_pending: Vec<u8>,
+    prebuffer: Vec<Vec<u8>>,
+    first_pcm_at: Option<Instant>,
+    reported_playing: bool,
+    /// The song title, sent once playback is confirmed (the controller only takes
+    /// titles while playing).
+    title: Option<String>,
+}
+
+impl Playback {
+    fn start(generation: u64, codec: StreamCodec, title: Option<String>) -> Result<Self, String> {
+        Ok(Self {
+            generation,
+            decoder: None,
+            wave: None,
+            _com: ComMfGuard::init()?,
+            codec,
+            pcm_pending: Vec::with_capacity(64 * 1024),
+            prebuffer: Vec::with_capacity(PREBUFFER_CHUNKS),
+            first_pcm_at: None,
+            reported_playing: false,
+            title,
+        })
+    }
+
+    fn set_title<F: Fn(AudioEvent)>(&mut self, title: Option<String>, on_event: &F) {
+        if self.reported_playing {
+            on_event(AudioEvent::IcyTitle {
+                generation: self.generation,
+                title: title.clone(),
+            });
+        }
+        self.title = title;
+    }
+
+    fn feed<F: Fn(AudioEvent)>(
+        &mut self,
+        frame: &AudioFrame,
+        cancel: &CancelToken,
+        on_event: &F,
+    ) -> Result<(), String> {
+        let dec = match self.decoder.as_mut() {
+            Some(d) => d,
+            None => {
+                let d = MfAudioDecoder::new(self.codec, frame.sample_rate, frame.channels)?;
+                self.decoder.insert(d)
+            }
+        };
+        dec.decode_frame(&frame.data, &mut self.pcm_pending)?;
+
+        let sr = dec.sample_rate;
+        let ch = dec.channels;
+        let block_align = (ch * 2) as usize;
+        let chunk_size = (((sr * ch * 2) / 10) as usize / block_align).max(1) * block_align;
+
+        while self.pcm_pending.len() >= chunk_size {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let chunk: Vec<u8> = self.pcm_pending.drain(..chunk_size).collect();
+            if self.first_pcm_at.is_none() {
+                self.first_pcm_at = Some(Instant::now());
+            }
+
+            // Reopen waveOut if stream output format changed (e.g. HE-AAC SBR switch).
+            let need_reopen = self
+                .wave
+                .as_ref()
+                .is_some_and(|w| w.sample_rate != sr || w.channels != ch);
+            if need_reopen {
+                self.wave = None;
+                self.prebuffer.clear();
+            }
+
+            if self.wave.is_none() {
+                self.prebuffer.push(chunk);
+                let elapsed_ready = self
+                    .first_pcm_at
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(500));
+                if self.prebuffer.len() >= PREBUFFER_CHUNKS || elapsed_ready {
+                    let mut player = WaveOutPlayer::open(sr, ch)?;
+                    for queued in self.prebuffer.drain(..) {
+                        player.write_chunk(&queued, cancel)?;
+                    }
+                    self.wave = Some(player);
+                    if !self.reported_playing {
+                        self.reported_playing = true;
+                        on_event(AudioEvent::Playing {
+                            generation: self.generation,
+                        });
+                        if self.title.is_some() {
+                            on_event(AudioEvent::IcyTitle {
+                                generation: self.generation,
+                                title: self.title.clone(),
+                            });
+                        }
+                    }
+                }
+            } else if let Some(player) = self.wave.as_mut() {
+                player.write_chunk(&chunk, cancel)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn run_http_decode_loop<F: Fn(AudioEvent)>(
     req: *mut c_void,
     url: &str,
-    generation: u64,
-    cancel: &CancelToken,
+    control: &StreamControl,
     on_event: &F,
 ) -> Result<(), String> {
+    let cancel = &control.cancel;
     let icy_hdr = wide_null("Icy-MetaData: 1\r\n");
     unsafe {
         let _ =
@@ -782,15 +1129,13 @@ fn run_http_decode_loop<F: Fn(AudioEvent)>(
     let codec = StreamCodec::detect(&content_type, url);
     let mut demux = IcyDemuxer::new(metaint);
     let mut extractor = FrameExtractor::new(codec);
-    let mut decoder: Option<MfAudioDecoder> = None;
-    let mut wave: Option<WaveOutPlayer> = None;
+    // While buffering, the newest frames wait here; on promotion playback starts
+    // from them, so the station is heard at once.
+    let mut ring = FrameRing::new(prefetch::BUFFER_US);
+    let mut playback: Option<Playback> = None;
 
     let mut net_chunk = [0u8; 4096];
     let mut audio_bytes = Vec::<u8>::with_capacity(8192);
-    let mut pcm_pending = Vec::<u8>::with_capacity(64 * 1024);
-    let mut prebuffer: Vec<Vec<u8>> = Vec::with_capacity(PREBUFFER_CHUNKS);
-    let mut first_pcm_at: Option<Instant> = None;
-    let mut reported_playing = false;
     let mut last_title: Option<String> = None;
 
     while !cancel.is_cancelled() {
@@ -827,12 +1172,30 @@ fn run_http_decode_loop<F: Fn(AudioEvent)>(
             return Err("stream disconnected".to_string());
         }
 
+        // Follow promotion to playback and demotion back to buffering.
+        match (
+            control.generation(),
+            playback.as_ref().map(|p| p.generation),
+        ) {
+            (Some(generation), current) if current != Some(generation) => {
+                let mut started = Playback::start(generation, codec, last_title.clone())?;
+                for frame in ring.drain() {
+                    started.feed(&frame, cancel, on_event)?;
+                }
+                playback = Some(started);
+            }
+            (None, Some(_)) => playback = None,
+            _ => {}
+        }
+
         audio_bytes.clear();
         let title_updates = demux.feed(&net_chunk[..read as usize], &mut audio_bytes);
         for title in title_updates {
             if title != last_title {
                 last_title = title.clone();
-                on_event(AudioEvent::IcyTitle { generation, title });
+                if let Some(p) = playback.as_mut() {
+                    p.set_title(title, on_event);
+                }
             }
         }
 
@@ -841,53 +1204,9 @@ fn run_http_decode_loop<F: Fn(AudioEvent)>(
             if cancel.is_cancelled() {
                 return Ok(());
             }
-            let dec = match decoder.as_mut() {
-                Some(d) => d,
-                None => {
-                    let d = MfAudioDecoder::new(codec, frame.sample_rate, frame.channels)?;
-                    decoder.insert(d)
-                }
-            };
-            dec.decode_frame(&frame.data, &mut pcm_pending)?;
-
-            let sr = dec.sample_rate;
-            let ch = dec.channels;
-            let block_align = (ch * 2) as usize;
-            let chunk_size = (((sr * ch * 2) / 10) as usize / block_align).max(1) * block_align;
-
-            while pcm_pending.len() >= chunk_size {
-                let chunk: Vec<u8> = pcm_pending.drain(..chunk_size).collect();
-                if first_pcm_at.is_none() {
-                    first_pcm_at = Some(Instant::now());
-                }
-
-                // Reopen waveOut if stream output format changed (e.g. HE-AAC SBR switch).
-                let need_reopen = wave
-                    .as_ref()
-                    .is_some_and(|w| w.sample_rate != sr || w.channels != ch);
-                if need_reopen {
-                    wave = None;
-                    prebuffer.clear();
-                }
-
-                if wave.is_none() {
-                    prebuffer.push(chunk);
-                    let elapsed_ready =
-                        first_pcm_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(500));
-                    if prebuffer.len() >= PREBUFFER_CHUNKS || elapsed_ready {
-                        let mut player = WaveOutPlayer::open(sr, ch)?;
-                        for queued in prebuffer.drain(..) {
-                            player.write_chunk(&queued, cancel)?;
-                        }
-                        wave = Some(player);
-                        if !reported_playing {
-                            reported_playing = true;
-                            on_event(AudioEvent::Playing { generation });
-                        }
-                    }
-                } else if let Some(player) = wave.as_mut() {
-                    player.write_chunk(&chunk, cancel)?;
-                }
+            match playback.as_mut() {
+                Some(p) => p.feed(&frame, cancel, on_event)?,
+                None => ring.push(frame),
             }
         }
     }
@@ -931,4 +1250,79 @@ fn query_header_string(
 
 fn wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn playing(events: &Mutex<Vec<AudioEvent>>) -> Vec<u64> {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                AudioEvent::Playing { generation } => Some(*generation),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dry_run_worker_starts_prefetched_stations_at_once() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let worker = AudioWorker::spawn(true, move |e| sink.lock().unwrap().push(e));
+
+        // Prefetched: playing before the Stop queued right behind it is handled.
+        worker.prefetch(vec!["a".into()]);
+        worker.play(1, "a".into(), vec!["b".into()]);
+        worker.stop();
+        // Prefetched by the previous Play's set.
+        worker.play(2, "b".into(), Vec::new());
+        worker.stop();
+        // Not prefetched (the last set was empty): still connecting when stopped.
+        worker.play(3, "a".into(), Vec::new());
+        worker.stop();
+        drop(worker);
+        assert_eq!(playing(&events), vec![1, 2]);
+        assert!(events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            AudioEvent::IcyTitle {
+                generation: 1,
+                title: Some(_)
+            }
+        )));
+
+        // Without a Stop, an unprefetched station connects after the short delay.
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let worker = AudioWorker::spawn(true, move |e| sink.lock().unwrap().push(e));
+        worker.play(7, "x".into(), Vec::new());
+        thread::sleep(FAKE_CONNECT * 3);
+        drop(worker);
+        assert_eq!(playing(&events), vec![7]);
+    }
+
+    #[test]
+    fn stream_control_promotes_only_a_live_buffering_stream() {
+        let control = StreamControl::new(MODE_PREFETCH);
+        assert_eq!(control.generation(), None);
+        assert!(control.swap_mode(MODE_PREFETCH, 5));
+        assert_eq!(control.generation(), Some(5));
+        assert!(!control.swap_mode(MODE_PREFETCH, 6), "already playing");
+        assert!(
+            control.wait_unless_promoted(Duration::from_secs(5)),
+            "returns at once"
+        );
+        assert!(control.swap_mode(5, MODE_PREFETCH));
+        control.mode.store(MODE_DEAD, Ordering::Release);
+        assert_eq!(control.generation(), None);
+        assert!(
+            !control.swap_mode(MODE_PREFETCH, 7),
+            "a dead stream is not promoted"
+        );
+        control.cancel.cancel();
+        assert!(!control.wait_unless_promoted(Duration::from_secs(5)));
+    }
 }

@@ -73,16 +73,18 @@ pub enum SettingsControl {
     OpenStations,
     ReloadStations,
     CloseMenuOnStation,
+    FastSwitching,
     Theme(ThemeChoice),
     StartWithWindows,
     OpenLog,
 }
 
 impl SettingsControl {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::OpenStations,
         Self::ReloadStations,
         Self::CloseMenuOnStation,
+        Self::FastSwitching,
         Self::Theme(ThemeChoice::Auto),
         Self::Theme(ThemeChoice::Light),
         Self::Theme(ThemeChoice::Dark),
@@ -104,6 +106,7 @@ impl SettingsControl {
             Self::OpenStations => "Open stations.m3u",
             Self::ReloadStations => "Reload stations",
             Self::CloseMenuOnStation => "Close menu after choosing a station",
+            Self::FastSwitching => "Fast station switching",
             Self::Theme(ThemeChoice::Auto) => "Auto",
             Self::Theme(ThemeChoice::Light) => "Light",
             Self::Theme(ThemeChoice::Dark) => "Dark",
@@ -114,7 +117,9 @@ impl SettingsControl {
 
     pub fn kind(self) -> ControlKind {
         match self {
-            Self::CloseMenuOnStation | Self::StartWithWindows => ControlKind::Toggle,
+            Self::CloseMenuOnStation | Self::FastSwitching | Self::StartWithWindows => {
+                ControlKind::Toggle
+            }
             Self::Theme(_) => ControlKind::Segment,
             _ => ControlKind::Button,
         }
@@ -135,6 +140,7 @@ pub struct SettingsView {
     /// `None` when startup registration is unavailable (development and smoke runs).
     pub start_with_windows: Option<bool>,
     pub close_menu_on_station: bool,
+    pub fast_switching: bool,
     pub theme: ThemeChoice,
 }
 
@@ -148,6 +154,7 @@ impl SettingsView {
         match control {
             SettingsControl::Theme(choice) => Some(self.theme == choice),
             SettingsControl::CloseMenuOnStation => Some(self.close_menu_on_station),
+            SettingsControl::FastSwitching => Some(self.fast_switching),
             SettingsControl::StartWithWindows => Some(self.start_with_windows.unwrap_or(false)),
             _ => None,
         }
@@ -197,7 +204,7 @@ pub fn layout(text_width: impl Fn(&str) -> f32) -> Layout {
         .fold(SEGMENT_MIN_W, f32::max)
         .min(content_w / 3.0);
     let mut segment_group = Rect::default();
-    let groups: [(&'static str, &[SettingsControl]); 5] = [
+    let groups: [(&'static str, &[SettingsControl]); 6] = [
         (
             "Stations",
             &[
@@ -206,6 +213,7 @@ pub fn layout(text_width: impl Fn(&str) -> f32) -> Layout {
             ],
         ),
         ("Tray menu", &[SettingsControl::CloseMenuOnStation]),
+        ("Playback", &[SettingsControl::FastSwitching]),
         ("Appearance", &segments),
         ("Startup", &[SettingsControl::StartWithWindows]),
         ("Troubleshooting", &[SettingsControl::OpenLog]),
@@ -309,12 +317,14 @@ mod tests {
         let view = SettingsView {
             start_with_windows: None,
             close_menu_on_station: false,
+            fast_switching: true,
             theme: ThemeChoice::Dark,
         };
         assert!(!view.enabled(SettingsControl::StartWithWindows));
         assert!(view.enabled(SettingsControl::OpenLog));
         assert_eq!(view.is_on(SettingsControl::StartWithWindows), Some(false));
         assert_eq!(view.is_on(SettingsControl::CloseMenuOnStation), Some(false));
+        assert_eq!(view.is_on(SettingsControl::FastSwitching), Some(true));
         assert_eq!(view.is_on(SettingsControl::OpenStations), None);
         assert_eq!(
             view.is_on(SettingsControl::Theme(ThemeChoice::Dark)),
@@ -328,6 +338,7 @@ mod tests {
         let enabled = SettingsView {
             start_with_windows: Some(true),
             close_menu_on_station: true,
+            fast_switching: false,
             theme: ThemeChoice::Auto,
         };
         assert!(enabled.enabled(SettingsControl::StartWithWindows));
@@ -338,7 +349,7 @@ mod tests {
     fn every_control_is_laid_out_once_inside_the_page_without_overlap() {
         let page = layout(approx_width);
         assert_eq!(page.controls.len(), SettingsControl::ALL.len());
-        assert_eq!(page.sections.len(), 5);
+        assert_eq!(page.sections.len(), 6);
         let bounds = Rect::new(0.0, 0.0, page.width, page.height);
         let inside = |r: &Rect| {
             r.x >= bounds.x

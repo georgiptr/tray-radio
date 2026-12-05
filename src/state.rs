@@ -87,6 +87,16 @@ impl RadioController {
         }
     }
 
+    /// The station at `url` is playing or connecting by the user's choice.
+    fn is_live(&self, url: &str) -> bool {
+        self.intent == UserIntent::Playing
+            && matches!(
+                &self.state,
+                PlaybackState::Connecting { station, .. } | PlaybackState::Playing { station, .. }
+                    if station.url == url
+            )
+    }
+
     pub fn now_playing(&self) -> Option<&str> {
         match &self.state {
             PlaybackState::Playing { now_playing, .. } => now_playing.as_deref(),
@@ -111,11 +121,16 @@ impl RadioController {
         self.play_index(index)
     }
 
-    /// Selects and starts playing the station at `index`.
+    /// Selects and starts playing the station at `index`. Choosing the station that is
+    /// already playing or connecting does nothing; while it waits to reconnect or after
+    /// an error, choosing it again retries at once.
     pub fn play_index(&mut self, index: usize) -> Vec<StateAction> {
         let Some(station) = self.stations.get(index).cloned() else {
             return Vec::new();
         };
+        if self.is_live(&station.url) {
+            return Vec::new();
+        }
         self.generation += 1;
         let gen_id = self.generation;
         self.selected_url = Some(station.url.clone());
@@ -509,6 +524,35 @@ mod tests {
         assert!(empty.play_next().is_empty());
         assert!(empty.play_previous().is_empty());
         assert!(!empty.is_active());
+    }
+
+    #[test]
+    fn choosing_the_live_station_again_does_nothing_but_retries_when_waiting() {
+        let mut ctrl = RadioController::new(sample_stations(), None);
+        ctrl.play_index(0);
+        let gen_id = ctrl.generation();
+        assert!(ctrl.play_index(0).is_empty(), "connecting: ignored");
+        assert!(ctrl.on_stream_playing(gen_id));
+        assert!(ctrl.play_index(0).is_empty(), "playing: ignored");
+        assert_eq!(ctrl.generation(), gen_id, "the stream is not restarted");
+
+        // Waiting to reconnect: choosing it again retries at once.
+        ctrl.on_stream_error(gen_id, "dropped".into());
+        let retry = ctrl.play_index(0);
+        assert!(matches!(
+            retry.last(),
+            Some(StateAction::StartStream { .. })
+        ));
+
+        // After Stop it starts again.
+        ctrl.stop();
+        assert!(!ctrl.play_index(0).is_empty());
+
+        // A one-station list: Next wraps to the live station and does nothing.
+        let mut single = RadioController::new(sample_stations()[..1].to_vec(), None);
+        single.play_selected();
+        assert!(single.play_next().is_empty());
+        assert!(single.play_previous().is_empty());
     }
 
     #[test]

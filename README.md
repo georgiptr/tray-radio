@@ -34,6 +34,9 @@ the menu. Click outside it, press
 Esc or click the tray icon again to close it.
 
 - Pick a station from the list. Long lists scroll with the mouse wheel.
+  Choosing the station that is already playing leaves it playing.
+- If the song title is too long for its line, rest the pointer on it to see
+  all of it.
 - **Previous / Play-Stop / Next** buttons switch stations and start or stop
   playback. Next and Previous wrap around the list.
 - The buttons on the left open **Settings** (cog) and **exit** the app (power).
@@ -44,6 +47,14 @@ The settings window has:
 - **Open stations.m3u** to edit your station list, **Reload stations** to apply it.
 - **Close menu after choosing a station** (on by default). Turn it off to keep
   the menu open while you switch between stations.
+- **Fast station switching** (off by default). When on, TrayRadio quietly
+  starts streaming the stations around the one you pick, without playing them.
+  It keeps the 3 stations ahead and 2 behind in the direction you moved, plus
+  the one you left. Opening the menu adds 2 above and 2 below the selected
+  station. The next station you choose then starts almost at once, about 5
+  seconds behind live. Unused streams are dropped 10 seconds after your last
+  switch, or after the menu closes. This uses extra bandwidth: one stream per
+  prefetched station, for those few seconds.
 - **Appearance**: Auto (follows Windows), Light or Dark, for the menu and the
   settings window.
 - **Start with Windows** (off by default).

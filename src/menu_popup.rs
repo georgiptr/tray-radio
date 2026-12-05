@@ -40,18 +40,23 @@ use windows::core::{BOOL, PCWSTR, w};
 
 use crate::gfx::render::{Align, Painter, Renderer, TextStyle};
 use crate::gfx::theme::{self, Color, Theme};
+use crate::menu_tooltip::{self, TipRequest};
 use crate::settings_model::Rect;
 use crate::tray_menu::{
     HOVER_FADE_MS, MenuCommand, MenuLayout, MenuModel, NO_STATIONS_TEXT, NavKey, PxRect, Row,
-    STATE_FADE_MS, TEXT_LEFT, TEXT_RIGHT, Transition, TransportButton, layout, navigate, place,
-    transport_cells,
+    STATE_FADE_MS, TEXT_LEFT, TEXT_RIGHT, TIP_DELAY_MS, Transition, TransportButton, layout,
+    navigate, place, title_truncated, transport_cells,
 };
 
 /// Posted to the tray window; `WPARAM` carries `MenuCommand::code()`.
 pub const WM_MENU_COMMAND: u32 = WM_APP + 4;
+/// Posted to the tray window when the menu closes, however it closed.
+pub const WM_MENU_CLOSED: u32 = WM_APP + 6;
 
 const CLASS_NAME: PCWSTR = w!("TrayRadioMenu");
 const TIMER_ANIMATE: usize = 1;
+/// Fires when the pointer has rested on a cut-off song title.
+const TIMER_TIP: usize = 2;
 /// A tray click this soon after the menu closed by losing focus was the click
 /// that closed it, so it must not reopen the menu.
 const REOPEN_GUARD: Duration = Duration::from_millis(500);
@@ -79,7 +84,8 @@ struct MenuPopup {
     model: MenuModel,
     layout: MenuLayout,
     dpi: u32,
-    anchor: (i32, i32),
+    /// The tray icon's rectangle (or the pointer) the menu opens from.
+    anchor: PxRect,
     work: PxRect,
     opened: Instant,
     /// Fades on the clock `now_ms` (time since opening).
@@ -89,6 +95,8 @@ struct MenuPopup {
     playing: Transition<bool>,
     pressed: Option<MenuCommand>,
     tracking_leave: bool,
+    /// The title tooltip timer is running or the tooltip is shown.
+    tip_armed: bool,
     /// Set by `close`, so the deactivation during destruction is not a dismissal.
     closing: bool,
 }
@@ -115,11 +123,19 @@ pub fn take_recent_dismissal() -> bool {
 }
 
 /// Opens the menu at `anchor` (the pointer, in screen pixels).
-pub fn open(owner: HWND, model: MenuModel, development: bool, anchor: POINT) -> Result<(), String> {
+/// Opens the menu for the tray icon at `anchor` (screen pixels).
+pub fn open(
+    owner: HWND,
+    model: MenuModel,
+    development: bool,
+    anchor: PxRect,
+) -> Result<(), String> {
     close();
     DISMISSED_AT.set(None);
-    let work = work_area(anchor);
-    let hwnd = create(anchor)?;
+    let (cx, cy) = anchor.center();
+    let center = POINT { x: cx, y: cy };
+    let work = work_area(center);
+    let hwnd = create(center)?;
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     let theme = theme::detect(development, model.theme);
     let backdrop = enable_backdrop(hwnd, theme.dark);
@@ -150,7 +166,7 @@ pub fn open(owner: HWND, model: MenuModel, development: bool, anchor: POINT) -> 
         model,
         layout: layout(&MenuModel::default(), |_| 0.0, 0.0, 0.0),
         dpi,
-        anchor: (anchor.x, anchor.y),
+        anchor,
         work,
         opened: Instant::now(),
         highlight: Transition::new(None, HOVER_FADE_MS),
@@ -159,6 +175,7 @@ pub fn open(owner: HWND, model: MenuModel, development: bool, anchor: POINT) -> 
         playing: Transition::new(playing, STATE_FADE_MS),
         pressed: None,
         tracking_leave: false,
+        tip_armed: false,
         closing: false,
     };
     popup.relayout(0.0);
@@ -192,8 +209,13 @@ pub fn update(model: MenuModel) {
         }
         p.selection.set(model.selected, now);
         p.playing.set(model.playing, now);
+        let title_changed = p.model.now_playing != model.now_playing;
         p.title.set(model.now_playing.clone(), now);
         p.model = model;
+        if title_changed {
+            // The next pointer move over the line decides again.
+            p.tip_armed = false;
+        }
         if p.highlight.current().is_some_and(|c| !p.model.enabled(c)) {
             p.highlight.set(None, now);
         }
@@ -204,6 +226,9 @@ pub fn update(model: MenuModel) {
     })
     .flatten();
     if let Some((hwnd, x, y, w, h)) = changed {
+        if with_window(|p| p.tip_armed) == Some(false) {
+            disarm_tip(hwnd);
+        }
         // SAFETY: plain geometry call on the live popup; no state borrow is held.
         unsafe {
             let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -214,6 +239,7 @@ pub fn update(model: MenuModel) {
 
 /// Closes the menu if it is open.
 pub fn close() {
+    menu_tooltip::hide();
     if let Some(hwnd) = with_window(|p| {
         p.closing = true;
         p.hwnd
@@ -318,6 +344,67 @@ fn start_animation(hwnd: HWND) {
     invalidate(hwnd);
 }
 
+/// Stops the title tooltip timer and hides the tooltip.
+fn disarm_tip(hwnd: HWND) {
+    with_window(|p| p.tip_armed = false);
+    // SAFETY: stops this window's own timer.
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_TIP);
+    }
+    menu_tooltip::hide();
+}
+
+/// Arms or disarms the title tooltip for a pointer at `lparam`.
+fn track_tip(hwnd: HWND, lparam: LPARAM) {
+    let Some((over, armed)) = with_window(|p| (p.over_cut_title(lparam), p.tip_armed)) else {
+        return;
+    };
+    if over && !armed {
+        with_window(|p| p.tip_armed = true);
+        // SAFETY: (re)starts this window's own timer; it sends no messages.
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_TIP, TIP_DELAY_MS, None);
+        }
+    } else if !over && (armed || menu_tooltip::is_shown()) {
+        disarm_tip(hwnd);
+    }
+}
+
+/// Shows the full title once the pointer has rested on it.
+fn show_tip(hwnd: HWND) {
+    // SAFETY: stops this window's own timer.
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_TIP);
+    }
+    let request = with_window(|p| {
+        let text = p.model.now_playing.clone()?;
+        let line = p.title_line()?;
+        let (x, y, _, _) = p.placement();
+        let screen = PxRect {
+            left: x + p.px(line.x),
+            top: y + p.px(line.y),
+            right: x + p.px(line.right()),
+            bottom: y + p.px(line.bottom()),
+        };
+        Some((text, screen, p.work, p.dpi, p.theme, p.backdrop_fill()))
+    })
+    .flatten();
+    if let Some((text, line, work, dpi, theme, background)) = request {
+        let shown = menu_tooltip::show(&TipRequest {
+            owner: hwnd,
+            text: &text,
+            line,
+            work,
+            dpi,
+            theme,
+            background,
+        });
+        if shown.is_err() {
+            with_window(|p| p.tip_armed = false);
+        }
+    }
+}
+
 fn invalidate(hwnd: HWND) {
     // SAFETY: InvalidateRect only queues WM_PAINT.
     unsafe {
@@ -356,6 +443,36 @@ impl MenuPopup {
         let size = (self.px(self.layout.width), self.px(self.layout.height));
         let at = place(self.anchor, size, self.work);
         (at.x, at.y, size.0, size.1)
+    }
+
+    /// Where the song title is drawn, in DIPs.
+    fn title_line(&self) -> Option<Rect> {
+        let row = self.layout.row_rect(Row::NowPlaying)?;
+        Some(Rect::new(
+            row.x + TEXT_LEFT,
+            row.y,
+            (row.w - TEXT_LEFT - TEXT_RIGHT).max(0.0),
+            row.h,
+        ))
+    }
+
+    /// The pointer at `lparam` rests on a song title that is cut off.
+    fn over_cut_title(&self, lparam: LPARAM) -> bool {
+        let (Some(title), Some(row)) = (
+            self.model.now_playing.as_deref(),
+            self.layout.row_rect(Row::NowPlaying),
+        ) else {
+            return false;
+        };
+        let (x, y) = self.to_dip(lparam);
+        let available = (row.w - TEXT_LEFT - TEXT_RIGHT).max(0.0);
+        row.contains(x, y)
+            && title_truncated(self.renderer.text_width(title, TextStyle::Body), available)
+    }
+
+    /// The tooltip's fill: the menu's solid colour, as the tooltip has no backdrop.
+    fn backdrop_fill(&self) -> Color {
+        solid_background(&self.theme)
     }
 
     fn to_dip(&self, lparam: LPARAM) -> (f32, f32) {
@@ -585,6 +702,10 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             with_window(|p| p.renderer.resize(width, height));
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_TIP => {
+            show_tip(hwnd);
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_ANIMATE => {
             if with_window(|p| p.animating()) != Some(true) {
                 // SAFETY: stops this window's own timer.
@@ -603,6 +724,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 p.tracking_leave = true;
                 (changed, start)
             });
+            track_tip(hwnd, lparam);
             if let Some((changed, start)) = track {
                 if start {
                     let mut tme = TRACKMOUSEEVENT {
@@ -623,6 +745,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
+            disarm_tip(hwnd);
             with_window(|p| {
                 p.tracking_leave = false;
                 p.set_highlight(None);
@@ -696,9 +819,16 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
         WM_DESTROY => {
             // Drop the renderer now; the next open builds a fresh one.
             let state = WINDOW.with(|cell| cell.try_borrow_mut().ok().and_then(|mut s| s.take()));
+            if let Some(owner) = state.as_ref().map(|p| p.owner) {
+                // SAFETY: posting only queues the message for the tray window.
+                unsafe {
+                    let _ = PostMessageW(Some(owner), WM_MENU_CLOSED, WPARAM(0), LPARAM(0));
+                }
+            }
             drop(state);
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_ANIMATE);
+                let _ = KillTimer(Some(hwnd), TIMER_TIP);
             }
             LRESULT(0)
         }
@@ -769,7 +899,7 @@ mod tests {
     fn native_ui_menu_posts_clicks_keys_and_updates_in_place() {
         hidden_desktop();
         let owner = message_window();
-        open(owner, model(3, true), true, POINT { x: 400, y: 700 }).expect("menu opens");
+        open(owner, model(3, true), true, PxRect::at(400, 700)).expect("menu opens");
         assert!(is_open());
         let hwnd = with_window(|p| p.hwnd).unwrap();
 
@@ -843,10 +973,61 @@ mod tests {
     }
 
     #[test]
+    fn native_ui_cut_off_title_shows_the_full_text_on_hover() {
+        hidden_desktop();
+        let owner = message_window();
+        let mut long = model(2, true);
+        long.now_playing = Some(
+            "An Unusually Long Artist Name featuring Several Guests -              A Song Title That Goes On and On (Extended Live Version)"
+                .to_string(),
+        );
+        open(owner, long, false, PxRect::at(500, 700)).unwrap();
+        let hwnd = with_window(|p| p.hwnd).unwrap();
+        let (line, dpi) = with_window(|p| (p.title_line().unwrap(), p.dpi)).unwrap();
+        let over_title = lparam_at(line.x + 10.0, line.y + line.h / 2.0, dpi);
+        let move_to = |at: LPARAM| unsafe {
+            SendMessageW(hwnd, WM_MOUSEMOVE, Some(WPARAM(0)), Some(at));
+        };
+
+        move_to(over_title);
+        assert_eq!(with_window(|p| p.tip_armed), Some(true), "timer armed");
+        assert!(!menu_tooltip::is_shown(), "not before the delay");
+        unsafe {
+            SendMessageW(hwnd, WM_TIMER, Some(WPARAM(TIMER_TIP)), None);
+        }
+        assert!(menu_tooltip::is_shown(), "shown after resting on the title");
+        assert!(is_open(), "showing the tooltip does not close the menu");
+
+        // Moving off the title hides it; a new title hides it as well.
+        let station = with_window(|p| p.layout.row_rect(Row::Station(0)).unwrap()).unwrap();
+        move_to(lparam_at(station.x + 10.0, station.y + 10.0, dpi));
+        assert!(!menu_tooltip::is_shown());
+        move_to(over_title);
+        unsafe {
+            SendMessageW(hwnd, WM_TIMER, Some(WPARAM(TIMER_TIP)), None);
+        }
+        assert!(menu_tooltip::is_shown());
+        update(model(2, true));
+        assert!(!menu_tooltip::is_shown(), "title changed");
+
+        // A title that fits never arms the tooltip.
+        move_to(over_title);
+        assert_eq!(with_window(|p| p.tip_armed), Some(false));
+        unsafe {
+            SendMessageW(hwnd, WM_MOUSELEAVE, None, None);
+        }
+        close();
+        assert!(!menu_tooltip::is_shown());
+        unsafe {
+            let _ = DestroyWindow(owner);
+        }
+    }
+
+    #[test]
     fn native_ui_focus_loss_closes_and_guards_the_closing_tray_click() {
         hidden_desktop();
         let owner = message_window();
-        open(owner, model(2, false), false, POINT { x: 300, y: 300 }).unwrap();
+        open(owner, model(2, false), false, PxRect::at(300, 300)).unwrap();
         let hwnd = with_window(|p| p.hwnd).unwrap();
         unsafe {
             SendMessageW(hwnd, WM_ACTIVATE, Some(WPARAM(WA_INACTIVE as usize)), None);
@@ -897,7 +1078,7 @@ mod tests {
         hidden_desktop();
         let owner = message_window();
         for (dark, name) in [(false, "tray-menu-light"), (true, "tray-menu-dark")] {
-            open(owner, screenshot_model(), false, POINT { x: 600, y: 900 }).unwrap();
+            open(owner, screenshot_model(), false, PxRect::at(600, 900)).unwrap();
             let image = with_window(|p| {
                 p.theme = Theme::new(dark, None, false);
                 let size = (p.layout.width, p.layout.height);

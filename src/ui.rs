@@ -3,13 +3,13 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-    Shell_NotifyIconW, ShellExecuteW,
+    NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
@@ -24,13 +24,14 @@ use crate::audio::{AudioEvent, AudioWorker};
 use crate::icon::OwnedIcon;
 use crate::log::AppLogger;
 use crate::m3u::{Station, default_sample_m3u, parse_m3u};
-use crate::menu_popup::{self, WM_MENU_COMMAND};
+use crate::menu_popup::{self, WM_MENU_CLOSED, WM_MENU_COMMAND};
 use crate::paths::AppPaths;
+use crate::prefetch::{Direction, PrefetchPlan};
 use crate::settings_model::{SettingsControl, SettingsView};
 use crate::settings_window::{self, WM_SETTINGS_COMMAND};
 use crate::state::{RadioController, StateAction};
 use crate::state_file::{PersistedState, StateSource, resolve_startup_state};
-use crate::tray_menu::{MenuCommand, MenuModel, TransportButton, keeps_menu_open};
+use crate::tray_menu::{MenuCommand, MenuModel, PxRect, TransportButton, keeps_menu_open};
 use crate::version::display_title;
 use crate::windows_startup::WindowsStartup;
 
@@ -40,6 +41,7 @@ const WM_WORKER_EVENT: u32 = WM_APP + 2;
 const TIMER_WATCH_CONFIG: usize = 1;
 const TIMER_RECONNECT: usize = 2;
 const TIMER_SMOKE: usize = 3;
+const TIMER_PREFETCH_EXPIRY: usize = 4;
 
 /// What happens to the tray menu after a command, decided while the runtime is
 /// borrowed and carried out after the borrow ends (`NATIVE_LIFETIMES`).
@@ -88,6 +90,10 @@ struct AppRuntime {
     pending_reconnect_gen: Option<u64>,
     last_stations_stamp: Option<FileStamp>,
     tray_added: bool,
+    /// Stations kept streaming for fast switching; empty while the setting is off.
+    prefetch: PrefetchPlan,
+    /// The clock `prefetch` runs on.
+    started: Instant,
 }
 
 thread_local! {
@@ -191,6 +197,8 @@ pub fn run_tray_app(
         pending_reconnect_gen: None,
         last_stations_stamp,
         tray_added: false,
+        prefetch: PrefetchPlan::new(),
+        started: Instant::now(),
     };
     runtime.add_tray_icon()?;
 
@@ -293,7 +301,8 @@ impl AppRuntime {
                         "Connecting to '{}' ({})",
                         station.name, station.url
                     ));
-                    self.audio.play(generation, station.url);
+                    self.audio
+                        .play(generation, station.url, self.prefetch.urls().to_vec());
                 }
                 StateAction::StopStream => {
                     self.audio.stop();
@@ -325,7 +334,77 @@ impl AppRuntime {
         self.update_tray_tooltip();
     }
 
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Sends the prefetch set to the audio worker and re-arms the expiry timer.
+    fn sync_prefetch(&mut self) {
+        self.audio.prefetch(self.prefetch.urls().to_vec());
+        self.arm_prefetch_timer();
+    }
+
+    fn arm_prefetch_timer(&self) {
+        // SAFETY: timers on the tray window, which this runtime owns.
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_PREFETCH_EXPIRY);
+            if let Some(deadline) = self.prefetch.deadline() {
+                let ms = deadline
+                    .saturating_sub(self.now_ms())
+                    .clamp(1, u32::MAX as u64);
+                SetTimer(Some(self.hwnd), TIMER_PREFETCH_EXPIRY, ms as u32, None);
+            }
+        }
+    }
+
+    /// Drops every prefetched stream (setting off, sleep, station list reloaded).
+    fn clear_prefetch(&mut self) {
+        if !self.prefetch.urls().is_empty() {
+            self.logger
+                .info("Fast switching: dropped prefetched stations");
+        }
+        self.prefetch.clear();
+        self.sync_prefetch();
+    }
+
+    fn on_prefetch_timer(&mut self) {
+        if self.prefetch.on_tick(self.now_ms()) {
+            self.logger
+                .info("Fast switching: prefetched stations unused, dropped");
+            self.sync_prefetch();
+        } else {
+            self.arm_prefetch_timer();
+        }
+    }
+
+    fn on_menu_opened(&mut self) {
+        if !self.persisted.fast_switching {
+            return;
+        }
+        let stations = self.controller.stations();
+        let selected = self.selected_index();
+        self.prefetch
+            .on_menu_open(stations, selected, self.controller.is_active());
+        self.sync_prefetch();
+    }
+
+    fn on_menu_closed(&mut self) {
+        if self.persisted.fast_switching {
+            self.prefetch.on_menu_close(self.now_ms());
+            self.arm_prefetch_timer();
+        }
+    }
+
+    fn selected_index(&self) -> Option<usize> {
+        let selected = self.controller.selected_url()?;
+        self.controller
+            .stations()
+            .iter()
+            .position(|s| s.url == selected)
+    }
+
     fn reload_stations_from_disk(&mut self) {
+        self.clear_prefetch();
         self.last_stations_stamp = FileStamp::of(&self.paths.stations_file);
         let stations = load_stations(&self.paths.stations_file, &self.logger);
         let count = stations.len();
@@ -372,6 +451,15 @@ impl AppRuntime {
                         self.update_tray_tooltip();
                     }
                 }
+                WorkerMessage::Audio(AudioEvent::PrefetchFailed {
+                    url,
+                    reason,
+                    retrying,
+                }) => {
+                    let then = if retrying { "retrying once" } else { "gave up" };
+                    self.logger
+                        .warn(&format!("Prefetch of {url} failed ({reason}); {then}"));
+                }
             }
         }
     }
@@ -394,6 +482,7 @@ impl AppRuntime {
         SettingsView {
             start_with_windows,
             close_menu_on_station: self.persisted.close_menu_on_station,
+            fast_switching: self.persisted.fast_switching,
             theme: self.persisted.theme,
         }
     }
@@ -413,15 +502,50 @@ impl AppRuntime {
     }
 
     fn handle_menu_command(&mut self, command: MenuCommand) -> MenuOutcome {
-        let actions = match command {
-            MenuCommand::Station(index) => self.controller.play_index(index),
-            MenuCommand::Transport(TransportButton::Previous) => self.controller.play_previous(),
-            MenuCommand::Transport(TransportButton::PlayStop) => self.controller.toggle_play_stop(),
-            MenuCommand::Transport(TransportButton::Next) => self.controller.play_next(),
+        let old_index = self.selected_index();
+        let left = self
+            .controller
+            .is_active()
+            .then(|| self.controller.active_station().map(|s| s.url.clone()))
+            .flatten();
+        let (actions, direction) = match command {
+            MenuCommand::Station(index) => (
+                self.controller.play_index(index),
+                Direction::of_click(old_index, index),
+            ),
+            MenuCommand::Transport(TransportButton::Previous) => {
+                (self.controller.play_previous(), Direction::Backward)
+            }
+            MenuCommand::Transport(TransportButton::PlayStop) => {
+                (self.controller.toggle_play_stop(), Direction::Forward)
+            }
+            MenuCommand::Transport(TransportButton::Next) => {
+                (self.controller.play_next(), Direction::Forward)
+            }
             MenuCommand::Settings => return MenuOutcome::OpenSettings(self.settings_view()),
             MenuCommand::Exit => return MenuOutcome::Exit,
         };
+        let starts = actions
+            .iter()
+            .any(|a| matches!(a, StateAction::StartStream { .. }));
+        if self.persisted.fast_switching
+            && starts
+            && let Some(center) = self.selected_index()
+        {
+            let now = self.now_ms();
+            self.prefetch.on_switch(
+                self.controller.stations(),
+                center,
+                direction,
+                left.as_deref(),
+                now,
+            );
+        }
+        // StartStream hands the prefetch set to the worker with the switch itself.
         self.apply_actions(actions);
+        if starts {
+            self.arm_prefetch_timer();
+        }
         if keeps_menu_open(command, self.persisted.close_menu_on_station) {
             MenuOutcome::KeepOpen
         } else {
@@ -443,6 +567,17 @@ impl AppRuntime {
                     self.persisted.close_menu_on_station
                 ));
                 self.save_state();
+            }
+            SettingsControl::FastSwitching => {
+                self.persisted.fast_switching = !self.persisted.fast_switching;
+                self.logger.info(&format!(
+                    "Fast station switching: {}",
+                    self.persisted.fast_switching
+                ));
+                self.save_state();
+                if !self.persisted.fast_switching {
+                    self.clear_prefetch();
+                }
             }
             SettingsControl::Theme(theme) => {
                 if self.persisted.theme != theme {
@@ -514,13 +649,41 @@ fn toggle_tray_menu(hwnd: HWND) {
     }) else {
         return;
     };
-    let mut anchor = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut anchor);
+    let anchor = tray_icon_rect(hwnd).unwrap_or_else(|| {
+        let mut pointer = POINT::default();
+        // SAFETY: `pointer` is a valid out-parameter.
+        unsafe {
+            let _ = GetCursorPos(&mut pointer);
+        }
+        PxRect::at(pointer.x, pointer.y)
+    });
+    match menu_popup::open(hwnd, model, dev_mode, anchor) {
+        Ok(()) => APP_STATE.with(|cell| {
+            if let Some(rt) = cell.borrow_mut().as_mut() {
+                rt.on_menu_opened();
+            }
+        }),
+        Err(e) => log_error(&format!("Could not open the tray menu: {e}")),
     }
-    if let Err(e) = menu_popup::open(hwnd, model, dev_mode, anchor) {
-        log_error(&format!("Could not open the tray menu: {e}"));
-    }
+}
+
+/// The tray icon's rectangle on screen, so the menu opens at the same place
+/// wherever on the icon the click landed.
+fn tray_icon_rect(hwnd: HWND) -> Option<PxRect> {
+    let id = NOTIFYICONIDENTIFIER {
+        cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        ..Default::default()
+    };
+    // SAFETY: `id` names the icon this window added; the result is a plain RECT.
+    let r = unsafe { Shell_NotifyIconGetRect(&id) }.ok()?;
+    (r.right > r.left && r.bottom > r.top).then_some(PxRect {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    })
 }
 
 /// Pushes the current state to the open menu, so it updates in place.
@@ -594,6 +757,14 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             }
             LRESULT(0)
         }
+        WM_MENU_CLOSED => {
+            APP_STATE.with(|cell| {
+                if let Some(rt) = cell.borrow_mut().as_mut() {
+                    rt.on_menu_closed();
+                }
+            });
+            LRESULT(0)
+        }
         WM_SETTINGS_COMMAND => {
             if let Some(control) = SettingsControl::from_code(wparam.0) {
                 let view = APP_STATE.with(|cell| {
@@ -639,6 +810,13 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                         }
                     });
                 }
+                TIMER_PREFETCH_EXPIRY => {
+                    APP_STATE.with(|cell| {
+                        if let Some(rt) = cell.borrow_mut().as_mut() {
+                            rt.on_prefetch_timer();
+                        }
+                    });
+                }
                 TIMER_SMOKE => unsafe {
                     let _ = KillTimer(Some(hwnd), TIMER_SMOKE);
                     let _ = DestroyWindow(hwnd);
@@ -653,6 +831,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             if event == PBT_APMRESUMEAUTOMATIC || event == PBT_APMRESUMESUSPEND {
                 APP_STATE.with(|cell| {
                     if let Some(rt) = cell.borrow_mut().as_mut() {
+                        rt.clear_prefetch();
                         let actions = rt.controller.on_system_resume();
                         rt.apply_actions(actions);
                     }
@@ -674,6 +853,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 let _ = KillTimer(Some(hwnd), TIMER_WATCH_CONFIG);
                 let _ = KillTimer(Some(hwnd), TIMER_RECONNECT);
                 let _ = KillTimer(Some(hwnd), TIMER_SMOKE);
+                let _ = KillTimer(Some(hwnd), TIMER_PREFETCH_EXPIRY);
                 PostQuitMessage(0);
             }
             LRESULT(0)
@@ -848,6 +1028,8 @@ pub mod testing {
             pending_reconnect_gen: None,
             last_stations_stamp: None,
             tray_added: false,
+            prefetch: PrefetchPlan::new(),
+            started: Instant::now(),
         };
         (rt, temp_dir)
     }
@@ -953,6 +1135,86 @@ pub mod testing {
         // Startup toggling is unavailable in development and changes nothing.
         let view = rt.handle_settings_command(SettingsControl::StartWithWindows);
         assert_eq!(view.start_with_windows, None);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    fn stations(n: usize) -> Vec<Station> {
+        (0..n)
+            .map(|i| Station {
+                name: format!("S{i}"),
+                url: format!("http://example.com/{i}"),
+            })
+            .collect()
+    }
+
+    fn prefetched(rt: &AppRuntime) -> Vec<String> {
+        rt.prefetch
+            .urls()
+            .iter()
+            .map(|u| u.trim_start_matches("http://example.com/").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn fast_switching_prefetches_around_switches_and_menu_and_drops_them() {
+        let (mut rt, temp_dir) = test_runtime("fast", stations(10));
+
+        // Off by default: switching prefetches nothing.
+        rt.on_menu_opened();
+        rt.handle_menu_command(MenuCommand::Station(4));
+        assert!(rt.prefetch.urls().is_empty());
+
+        let view = rt.handle_settings_command(SettingsControl::FastSwitching);
+        assert!(view.fast_switching);
+        let saved = fs::read_to_string(&rt.paths.state_file).unwrap();
+        assert!(PersistedState::from_json(&saved).unwrap().fast_switching);
+
+        // Clicking a station lower in the list: 3 below, 2 above, and the one left.
+        rt.handle_menu_command(MenuCommand::Station(8));
+        assert_eq!(prefetched(&rt), vec!["9", "0", "1", "7", "6", "4"]);
+        assert!(rt.prefetch.deadline().is_some());
+
+        // Previous moves up; choosing the live station again changes nothing.
+        rt.handle_menu_command(MenuCommand::Transport(TransportButton::Previous));
+        assert_eq!(prefetched(&rt), vec!["6", "5", "4", "8", "9"]);
+        rt.handle_menu_command(MenuCommand::Station(7));
+        assert_eq!(prefetched(&rt), vec!["6", "5", "4", "8", "9"]);
+
+        // The menu holds the set; closing it starts the clock; expiry drops it.
+        rt.on_menu_opened();
+        assert_eq!(rt.prefetch.deadline(), None);
+        rt.on_menu_closed();
+        let deadline = rt.prefetch.deadline().expect("clock started on close");
+        rt.on_prefetch_timer();
+        assert!(!rt.prefetch.urls().is_empty(), "not yet due");
+        rt.started -= std::time::Duration::from_millis(deadline + 1);
+        rt.on_prefetch_timer();
+        assert!(rt.prefetch.urls().is_empty());
+
+        // Stopped: opening the menu also prefetches the selected station.
+        rt.handle_menu_command(MenuCommand::Transport(TransportButton::PlayStop));
+        assert!(!rt.controller.is_active());
+        rt.on_menu_opened();
+        assert_eq!(prefetched(&rt), vec!["7", "8", "6", "9", "5"]);
+
+        // Play from Stopped counts as a forward switch.
+        rt.handle_menu_command(MenuCommand::Transport(TransportButton::PlayStop));
+        assert_eq!(prefetched(&rt), vec!["8", "9", "0", "6", "5"]);
+
+        // Turning the setting off drops the set and stops prefetching.
+        let view = rt.handle_settings_command(SettingsControl::FastSwitching);
+        assert!(!view.fast_switching);
+        assert!(rt.prefetch.urls().is_empty());
+        rt.on_menu_opened();
+        rt.on_menu_closed();
+        assert!(rt.prefetch.urls().is_empty());
+
+        // A reload of stations.m3u drops the set as well.
+        rt.handle_settings_command(SettingsControl::FastSwitching);
+        rt.handle_menu_command(MenuCommand::Transport(TransportButton::Next));
+        assert!(!rt.prefetch.urls().is_empty());
+        rt.reload_stations_from_disk();
+        assert!(rt.prefetch.urls().is_empty());
         let _ = fs::remove_dir_all(&temp_dir);
     }
 

@@ -14,11 +14,14 @@ pub const DEFAULT_CLOSE_MENU_ON_STATION: bool = true;
 const KEY_LAST_STATION_URL: &str = "last_station_url";
 const KEY_CLOSE_MENU_ON_STATION: &str = "close_menu_on_station";
 const KEY_THEME: &str = "theme";
+const KEY_FAST_SWITCHING: &str = "fast_switching";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedState {
     pub last_station_url: Option<String>,
     pub close_menu_on_station: bool,
+    /// Prefetch nearby stations so switching is instant (off by default).
+    pub fast_switching: bool,
     pub theme: ThemeChoice,
 }
 
@@ -27,6 +30,7 @@ impl Default for PersistedState {
         Self {
             last_station_url: None,
             close_menu_on_station: DEFAULT_CLOSE_MENU_ON_STATION,
+            fast_switching: false,
             theme: ThemeChoice::Auto,
         }
     }
@@ -53,6 +57,7 @@ impl PersistedState {
             "  \"{KEY_CLOSE_MENU_ON_STATION}\": {},",
             self.close_menu_on_station
         );
+        let _ = writeln!(out, "  \"{KEY_FAST_SWITCHING}\": {},", self.fast_switching);
         let _ = writeln!(out, "  \"{KEY_THEME}\": \"{}\"", self.theme.as_str());
         out.push_str("}\n");
         out
@@ -76,10 +81,17 @@ impl PersistedState {
                 (KEY_CLOSE_MENU_ON_STATION, Value::Bool(close)) => {
                     state.close_menu_on_station = close;
                 }
+                (KEY_FAST_SWITCHING, Value::Bool(on)) => state.fast_switching = on,
                 (KEY_THEME, Value::String(name)) => {
                     state.theme = ThemeChoice::parse(&name).unwrap_or(ThemeChoice::Auto);
                 }
-                (KEY_LAST_STATION_URL | KEY_CLOSE_MENU_ON_STATION | KEY_THEME, _) => {
+                (
+                    KEY_LAST_STATION_URL
+                    | KEY_CLOSE_MENU_ON_STATION
+                    | KEY_FAST_SWITCHING
+                    | KEY_THEME,
+                    _,
+                ) => {
                     return Err(format!("state.json key '{key}' has the wrong type"));
                 }
                 _ => {}
@@ -357,11 +369,13 @@ mod tests {
         let state = PersistedState {
             last_station_url: Some("https://radio.example.com/jazz \"live\"\\aac".to_string()),
             close_menu_on_station: false,
+            fast_switching: true,
             theme: ThemeChoice::Dark,
         };
         let text = state.to_json();
         assert!(text.contains(r#""theme": "dark""#));
         assert!(text.contains("\"close_menu_on_station\": false"));
+        assert!(text.contains("\"fast_switching\": true"));
         assert_eq!(PersistedState::from_json(&text).unwrap(), state);
 
         let empty = PersistedState::default();
@@ -374,6 +388,7 @@ mod tests {
         let state = PersistedState {
             last_station_url: Some("   ".to_string()),
             close_menu_on_station: true,
+            fast_switching: false,
             theme: ThemeChoice::Auto,
         };
         assert!(state.to_json().contains("null"));
@@ -389,6 +404,7 @@ mod tests {
         .unwrap();
         assert_eq!(state, PersistedState::default());
         assert!(state.close_menu_on_station);
+        assert!(!state.fast_switching, "fast switching is off by default");
         assert_eq!(state.theme, ThemeChoice::Auto);
     }
 
@@ -442,6 +458,7 @@ mod tests {
             "{\"a\": 1",
             "{\"close_menu_on_station\": \"yes\"}",
             "{\"last_station_url\": 5}",
+            "{\"fast_switching\": 1}",
         ] {
             assert!(PersistedState::from_json(bad).is_err(), "accepted: {bad:?}");
         }

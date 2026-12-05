@@ -18,9 +18,10 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
+    IDWriteFontCollection, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
@@ -91,6 +92,8 @@ pub struct Renderer {
     dpi: Cell<f32>,
     /// One left-aligned and one centred format per `TextStyle::ALL` entry.
     formats: Vec<[IDWriteTextFormat; 2]>,
+    /// Body text that wraps onto several lines from the top (tooltips).
+    wrapping: IDWriteTextFormat,
 }
 
 fn wide(value: &str) -> Vec<u16> {
@@ -170,6 +173,9 @@ impl Renderer {
                     Self::create_format(&write, family, style, Align::Center)?,
                 ]);
             }
+            let wrapping = Self::create_format(&write, body, TextStyle::Body, Align::Start)?;
+            wrapping.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            wrapping.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
             Ok(Self {
                 hwnd,
                 transparent,
@@ -178,6 +184,7 @@ impl Renderer {
                 target: RefCell::new(None),
                 dpi: Cell::new(dpi.max(96) as f32),
                 formats,
+                wrapping,
             })
         }
     }
@@ -345,6 +352,21 @@ impl Renderer {
     }
 }
 
+impl Renderer {
+    /// Height in DIPs of body `text` wrapped to `width`.
+    pub fn wrapped_height(&self, text: &str, width: f32) -> f32 {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        // SAFETY: `units` outlives the layout; metrics is a valid out-pointer.
+        unsafe {
+            self.write
+                .CreateTextLayout(&units, &self.wrapping, width.max(1.0), 100_000.0)
+                .and_then(|layout| layout.GetMetrics(&mut metrics))
+                .map_or(TextStyle::Body.size() * 1.4, |_| metrics.height)
+        }
+    }
+}
+
 /// Drawing surface handed to widgets for one frame.
 pub struct Painter<'a> {
     renderer: &'a Renderer,
@@ -431,6 +453,27 @@ impl Painter<'_> {
     /// One line, vertically centred, trimmed with an ellipsis.
     pub fn text(&self, r: Rect, text: &str, style: TextStyle, c: Color, align: Align) {
         self.text_alpha(r, text, style, c, align, 1.0);
+    }
+
+    /// Body text wrapped inside `r` from its top; lines past its bottom are cut
+    /// with an ellipsis.
+    pub fn text_wrapped(&self, r: Rect, text: &str, c: Color) {
+        if text.is_empty() || r.w <= 0.0 || r.h <= 0.0 {
+            return;
+        }
+        self.set(c);
+        let units: Vec<u16> = text.encode_utf16().collect();
+        // SAFETY: drawing between BeginDraw and EndDraw; `units` outlives the call.
+        unsafe {
+            self.rt.DrawText(
+                &units,
+                &self.renderer.wrapping,
+                &self.rect(r),
+                self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            )
+        };
     }
 
     /// `text` at partial opacity, for crossfades.
