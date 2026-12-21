@@ -119,3 +119,110 @@ pub fn render_radio_rgba(size: u32, dev_marker: bool) -> Vec<u8> {
 
     pixels
 }
+
+/// Dark outline colour that keeps the white artwork readable on light backgrounds.
+const OUTLINE_RGB: (u8, u8, u8) = (0x20, 0x20, 0x20);
+
+/// Returns `rgba` (straight alpha, `size`×`size`) with a soft dark outline drawn behind
+/// it, so a white glyph stays readable on both light and dark backgrounds. Used for the
+/// executable icon, which cannot follow the Windows theme.
+#[allow(dead_code)] // Used by build.rs only; the runtime tray icon follows the taskbar theme.
+pub fn with_dark_outline(rgba: &[u8], size: u32) -> Vec<u8> {
+    let n = size as usize;
+    let radius = (size as f32 / 28.0).max(1.0);
+    let reach = radius.ceil() as isize + 1;
+    let alpha = |x: isize, y: isize| -> f32 {
+        if x < 0 || y < 0 || x >= n as isize || y >= n as isize {
+            0.0
+        } else {
+            f32::from(rgba[(y as usize * n + x as usize) * 4 + 3]) / 255.0
+        }
+    };
+
+    let mut out = vec![0u8; rgba.len()];
+    for y in 0..n {
+        for x in 0..n {
+            // Outline coverage: soft disk dilation of the glyph's alpha.
+            let mut outline = 0.0f32;
+            for dy in -reach..=reach {
+                for dx in -reach..=reach {
+                    let d = ((dx * dx + dy * dy) as f32).sqrt();
+                    let weight = (radius + 1.0 - d).clamp(0.0, 1.0);
+                    if weight > 0.0 {
+                        outline = outline.max(alpha(x as isize + dx, y as isize + dy) * weight);
+                    }
+                }
+            }
+
+            // Glyph over outline, straight alpha.
+            let i = (y * n + x) * 4;
+            let ga = f32::from(rgba[i + 3]) / 255.0;
+            let oa = outline * (1.0 - ga);
+            let a = ga + oa;
+            if a <= 0.0 {
+                continue;
+            }
+            let mix = |glyph: u8, dark: u8| {
+                ((f32::from(glyph) * ga + f32::from(dark) * oa) / a).round() as u8
+            };
+            out[i] = mix(rgba[i], OUTLINE_RGB.0);
+            out[i + 1] = mix(rgba[i + 1], OUTLINE_RGB.1);
+            out[i + 2] = mix(rgba[i + 2], OUTLINE_RGB.2);
+            out[i + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pixel(rgba: &[u8], size: u32, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * size + x) * 4) as usize;
+        [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    }
+
+    #[test]
+    fn outline_surrounds_white_pixel_and_keeps_it_white() {
+        let size = 5;
+        let mut rgba = vec![0u8; 5 * 5 * 4];
+        let centre = ((2 * 5 + 2) * 4) as usize;
+        rgba[centre..centre + 4].copy_from_slice(&[255, 255, 255, 255]);
+
+        let out = with_dark_outline(&rgba, size);
+        assert_eq!(pixel(&out, size, 2, 2), [255, 255, 255, 255]);
+        let neighbour = pixel(&out, size, 3, 2);
+        assert_eq!(
+            neighbour[3], 255,
+            "neighbour is fully covered by the outline"
+        );
+        assert_eq!(
+            &neighbour[..3],
+            &[OUTLINE_RGB.0, OUTLINE_RGB.1, OUTLINE_RGB.2]
+        );
+        assert_eq!(
+            pixel(&out, size, 0, 0)[3],
+            0,
+            "far corner stays transparent"
+        );
+    }
+
+    #[test]
+    fn outlined_radio_is_readable_on_white() {
+        // Every visible edge of the white artwork must be bordered by dark pixels.
+        for size in [16u32, 32, 256] {
+            let out = with_dark_outline(&render_radio_rgba(size, false), size);
+            let dark = out
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[3] > 200 && p[0] < 0x40)
+                .count();
+            assert!(
+                dark > (size * size / 20) as usize,
+                "too little outline at {size}px"
+            );
+        }
+    }
+}

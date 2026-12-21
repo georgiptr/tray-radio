@@ -137,10 +137,10 @@ fn build_ico() -> Vec<u8> {
     // Small frames as BMP/DIB, 256px frame as compressed PNG per project conventions.
     let mut frames: Vec<(u32, Vec<u8>)> = Vec::new();
     for size in [16u32, 24, 32, 48] {
-        let rgba = icon_art::render_radio_rgba(size, false);
+        let rgba = icon_art::with_dark_outline(&icon_art::render_radio_rgba(size, false), size);
         frames.push((size, encode_ico_dib(size, &rgba)));
     }
-    let rgba_256 = icon_art::render_radio_rgba(256, false);
+    let rgba_256 = icon_art::with_dark_outline(&icon_art::render_radio_rgba(256, false), 256);
     frames.push((256, encode_png_rgba(256, 256, &rgba_256)));
 
     let count = frames.len() as u16;

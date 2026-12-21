@@ -16,11 +16,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, GetSystemMetrics, KillTimer, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
     SW_SHOWNORMAL, SetTimer, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::PCWSTR;
 
 use crate::audio::{AudioEvent, AudioWorker};
+use crate::gfx::theme;
 use crate::icon::OwnedIcon;
 use crate::log::AppLogger;
 use crate::m3u::{Station, default_sample_m3u, parse_m3u};
@@ -83,6 +84,8 @@ struct AppRuntime {
     logger: Arc<AppLogger>,
     startup: Option<WindowsStartup>,
     icon: OwnedIcon,
+    /// The taskbar theme `icon` was drawn for.
+    light_taskbar: bool,
     controller: RadioController,
     persisted: PersistedState,
     audio: AudioWorker,
@@ -100,6 +103,12 @@ thread_local! {
     static APP_STATE: RefCell<Option<AppRuntime>> = const { RefCell::new(None) };
     /// Kept apart from APP_STATE so every message can read it without a borrow.
     static TASKBAR_CREATED_MSG: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The tray icon at the small-icon size, drawn for the taskbar theme.
+fn create_tray_icon(dev_mode: bool, light_taskbar: bool) -> Result<OwnedIcon, String> {
+    let icon_size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    OwnedIcon::create_tray_icon(icon_size, dev_mode, light_taskbar)
 }
 
 fn wide_null(s: &str) -> Vec<u16> {
@@ -157,8 +166,8 @@ pub fn run_tray_app(
     }
     .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
 
-    let icon_size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
-    let icon = OwnedIcon::create_radio_icon(icon_size, dev_mode)?;
+    let light_taskbar = theme::taskbar_uses_light_theme();
+    let icon = create_tray_icon(dev_mode, light_taskbar)?;
 
     let queue = Arc::new(Mutex::new(VecDeque::<WorkerMessage>::new()));
     let hwnd_bits = hwnd.0 as isize;
@@ -190,6 +199,7 @@ pub fn run_tray_app(
         logger: Arc::clone(&logger),
         startup,
         icon,
+        light_taskbar,
         controller,
         persisted,
         audio,
@@ -276,6 +286,24 @@ impl AppRuntime {
         let nid = self.notify_icon_data();
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    /// Redraws the tray icon when the taskbar switched between light and dark.
+    fn follow_taskbar_theme(&mut self) {
+        let light_taskbar = theme::taskbar_uses_light_theme();
+        if light_taskbar == self.light_taskbar {
+            return;
+        }
+        match create_tray_icon(self.dev_mode, light_taskbar) {
+            Ok(icon) => {
+                self.icon = icon;
+                self.light_taskbar = light_taskbar;
+                self.update_tray_tooltip();
+            }
+            Err(e) => self
+                .logger
+                .warn(&format!("Failed to redraw the tray icon: {e}")),
         }
     }
 
@@ -737,6 +765,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
     if taskbar_msg != 0 && msg == taskbar_msg {
         APP_STATE.with(|cell| {
             if let Some(rt) = cell.borrow_mut().as_mut() {
+                rt.follow_taskbar_theme();
                 let _ = rt.add_tray_icon();
             }
         });
@@ -839,6 +868,15 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 refresh_tray_menu();
             }
             LRESULT(1)
+        }
+        WM_SETTINGCHANGE => {
+            // Sent with "ImmersiveColorSet" when the Windows light/dark mode changes.
+            APP_STATE.with(|cell| {
+                if let Some(rt) = cell.borrow_mut().as_mut() {
+                    rt.follow_taskbar_theme();
+                }
+            });
+            LRESULT(0)
         }
         WM_CLOSE => {
             unsafe {
@@ -1012,7 +1050,7 @@ pub mod testing {
         let paths = AppPaths::from_exe_path(&exe, true).unwrap();
         let _ = fs::create_dir_all(&paths.data_dir);
         let logger = Arc::new(AppLogger::new(paths.log_file.clone()));
-        let icon = OwnedIcon::create_radio_icon(16, true).unwrap();
+        let icon = OwnedIcon::create_tray_icon(16, true, false).unwrap();
         let controller = RadioController::new(stations, None);
         let rt = AppRuntime {
             hwnd: HWND::default(),
@@ -1021,6 +1059,7 @@ pub mod testing {
             logger,
             startup: None,
             icon,
+            light_taskbar: false,
             controller,
             persisted: PersistedState::default(),
             audio: AudioWorker::spawn(true, |_| {}),

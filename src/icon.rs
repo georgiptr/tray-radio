@@ -12,10 +12,23 @@ pub struct OwnedIcon {
     hicon: HICON,
 }
 
+/// Glyph colour on a light taskbar, close to Windows' own dark tray glyphs.
+const LIGHT_TASKBAR_GLYPH: (u8, u8, u8) = (0x1a, 0x1a, 0x1a);
+
 impl OwnedIcon {
-    pub fn create_radio_icon(size: i32, dev_marker: bool) -> Result<Self, String> {
+    /// The tray icon: white on a dark taskbar, near-black on a light one, so it
+    /// stays readable like the Windows tray glyphs. The development marker keeps
+    /// its colour.
+    pub fn create_tray_icon(
+        size: i32,
+        dev_marker: bool,
+        light_taskbar: bool,
+    ) -> Result<Self, String> {
         let dim = size.clamp(16, 256) as u32;
-        let rgba = render_radio_rgba(dim, dev_marker);
+        let mut rgba = render_radio_rgba(dim, dev_marker);
+        if light_taskbar {
+            tint_gray_pixels(&mut rgba, LIGHT_TASKBAR_GLYPH);
+        }
         let hicon = create_hicon_from_rgba(dim, &rgba)?;
         Ok(Self { hicon })
     }
@@ -134,10 +147,12 @@ mod tests {
 
     #[test]
     fn creates_and_destroys_normal_and_dev_icons() {
-        let normal = OwnedIcon::create_radio_icon(32, false).unwrap();
+        let normal = OwnedIcon::create_tray_icon(32, false, false).unwrap();
         assert!(!normal.raw().is_invalid());
-        let dev = OwnedIcon::create_radio_icon(16, true).unwrap();
+        let dev = OwnedIcon::create_tray_icon(16, true, false).unwrap();
         assert!(!dev.raw().is_invalid());
+        let light = OwnedIcon::create_tray_icon(16, true, true).unwrap();
+        assert!(!light.raw().is_invalid());
         let tinted = OwnedIcon::create_tinted_radio_icon(24, (0x1a, 0x1a, 0x1a)).unwrap();
         assert!(!tinted.raw().is_invalid());
     }

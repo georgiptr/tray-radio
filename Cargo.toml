@@ -1,6 +1,6 @@
 [package]
 name = "tray-radio"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 description = "Lightweight Windows tray internet radio player"
 license = "MIT"

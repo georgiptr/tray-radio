@@ -123,6 +123,17 @@ pub fn detect(development: bool, choice: ThemeChoice) -> Theme {
 }
 
 fn apps_use_light_theme() -> bool {
+    personalize_flag(windows::core::w!("AppsUseLightTheme"), true)
+}
+
+/// Whether the taskbar and notification area use the light theme. This is a separate
+/// Windows setting from the app theme; when it is missing the taskbar is dark.
+pub fn taskbar_uses_light_theme() -> bool {
+    personalize_flag(windows::core::w!("SystemUsesLightTheme"), false)
+}
+
+/// Reads a DWORD flag under `Themes\Personalize`, or `missing` when it cannot be read.
+fn personalize_flag(name: windows::core::PCWSTR, missing: bool) -> bool {
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     use windows::core::w;
     let mut value = 1u32;
@@ -132,14 +143,14 @@ fn apps_use_light_theme() -> bool {
         RegGetValueW(
             HKEY_CURRENT_USER,
             w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
-            w!("AppsUseLightTheme"),
+            name,
             RRF_RT_REG_DWORD,
             None,
             Some((&mut value as *mut u32).cast()),
             Some(&mut size),
         )
     };
-    status.is_err() || value != 0
+    if status.is_err() { missing } else { value != 0 }
 }
 
 fn accent_color() -> Option<Color> {
